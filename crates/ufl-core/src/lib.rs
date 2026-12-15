@@ -2,6 +2,7 @@
 
 pub mod flamenco;
 pub mod prefs;
+pub mod ps_templates;
 pub mod sheepit;
 pub mod ssh;
 pub mod worker;

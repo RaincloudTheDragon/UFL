@@ -1,4 +1,4 @@
-//! Remote worker start/stop via OpenSSH + embedded controller (Avalonia parity).
+//! Remote worker start/stop via OpenSSH + scripts under `scripts/` (Avalonia parity).
 
 use std::thread;
 use std::time::Duration;
@@ -8,11 +8,17 @@ use serde::Deserialize;
 
 use crate::flamenco;
 use crate::prefs::{GlobalSettings, WorkerConfig};
+use crate::ps_templates;
 use crate::sheepit;
 use crate::ssh::{encode_powershell_unicode_base64, SshClient, SshError};
 
-/// Embedded Avalonia `remote_worker_controller.ps1`.
+/// Long-running remote controller (deployed to UnifiedWorkers/controller.ps1).
 const CONTROLLER_PS1: &str = include_str!("../scripts/remote_worker_controller.ps1");
+const DEPLOY_CONTROLLER_PS1: &str = include_str!("../scripts/deploy_controller.ps1");
+const GET_WORKER_STATUS_PS1: &str = include_str!("../scripts/get_worker_status.ps1");
+const GATHER_DIAGNOSTICS_PS1: &str = include_str!("../scripts/gather_diagnostics.ps1");
+const START_ENSURE_PS1: &str = include_str!("../scripts/start_ensure.ps1");
+const STOP_WORKER_PS1: &str = include_str!("../scripts/stop_worker.ps1");
 
 /// Worker backend type string used on the remote (`sheepit` / `flamenco`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,10 +90,6 @@ impl From<SshError> for WorkerError {
     }
 }
 
-fn ps_escape_single(s: &str) -> String {
-    s.replace('\'', "''")
-}
-
 fn ensure_worker_ready(worker: &WorkerConfig, kind: WorkerKind) -> Result<(), WorkerError> {
     if worker.ssh.host.trim().is_empty() {
         return Err(WorkerError::EmptyHost);
@@ -127,17 +129,8 @@ fn build_mode_payload(
 
 /// Deploy embedded controller.ps1 to remote `%LocalAppData%\UnifiedWorkers`.
 pub fn deploy_controller(ssh: &SshClient, worker: &WorkerConfig) -> Result<(), WorkerError> {
-    let bytes = CONTROLLER_PS1.as_bytes();
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let script = format!(
-        r#"
-$ProgressPreference = 'SilentlyContinue'
-$dataRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'UnifiedWorkers'
-New-Item -ItemType Directory -Path $dataRoot -Force | Out-Null
-$controllerPath = Join-Path $dataRoot 'controller.ps1'
-[IO.File]::WriteAllBytes($controllerPath, [Convert]::FromBase64String('{b64}'))
-"#
-    );
+    let b64 = base64::engine::general_purpose::STANDARD.encode(CONTROLLER_PS1.as_bytes());
+    let script = ps_templates::fill(DEPLOY_CONTROLLER_PS1, &[("CONTROLLER_BASE64", &b64)]);
     ssh.execute_remote_script(worker, &script, false)?;
     Ok(())
 }
@@ -147,25 +140,12 @@ fn get_worker_status(
     worker: &WorkerConfig,
     kind: WorkerKind,
 ) -> Result<Option<WorkerStatus>, WorkerError> {
-    let worker_type = kind.as_str();
-    let name = ps_escape_single(&worker.name);
-    let script = format!(
-        r#"
-$ProgressPreference = 'SilentlyContinue'
-$dataRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'UnifiedWorkers'
-$instanceRoot = Join-Path (Join-Path $dataRoot '{worker_type}') '{name}'
-$metaPath = Join-Path $instanceRoot 'state\worker-info.json'
-if (Test-Path $metaPath) {{
-    try {{
-        $meta = Get-Content $metaPath -Raw | ConvertFrom-Json
-        $meta | ConvertTo-Json -Depth 5 -Compress
-    }} catch {{
-        Write-Error "Error reading metadata: $($_.Exception.Message)"
-    }}
-}} else {{
-    Write-Error "Metadata file not found at $metaPath"
-}}
-"#
+    let script = ps_templates::fill(
+        GET_WORKER_STATUS_PS1,
+        &[
+            ("WORKER_TYPE", kind.as_str()),
+            ("WORKER_NAME", &worker.name),
+        ],
     );
     let output = match ssh.execute_remote_script(worker, &script, false) {
         Ok(o) => o,
@@ -197,50 +177,13 @@ fn extract_json_object(output: &str) -> Option<String> {
     }
 }
 
-fn gather_diagnostics(
-    ssh: &SshClient,
-    worker: &WorkerConfig,
-    kind: WorkerKind,
-) -> String {
-    let worker_type = kind.as_str();
-    let name = ps_escape_single(&worker.name);
-    let script = format!(
-        r#"
-$ProgressPreference = 'SilentlyContinue'
-$ErrorActionPreference = 'Continue'
-$dataRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'UnifiedWorkers'
-$instanceRoot = Join-Path (Join-Path $dataRoot '{worker_type}') '{name}'
-$metaPath = Join-Path $instanceRoot 'state\worker-info.json'
-$logPath = Join-Path $instanceRoot 'logs\worker.log'
-$controllerPath = Join-Path $dataRoot 'controller.ps1'
-Write-Host "=== Diagnostics ==="
-Write-Host "Metadata file exists: $((Test-Path $metaPath))"
-Write-Host "Log file exists: $((Test-Path $logPath))"
-Write-Host "Controller script exists: $((Test-Path $controllerPath))"
-if (Test-Path $metaPath) {{
-    try {{
-        $meta = Get-Content $metaPath -Raw | ConvertFrom-Json
-        Write-Host "Metadata Status: $($meta.Status)"
-        Write-Host "Controller PID: $($meta.ControllerPid)"
-        Write-Host "Worker PID: $($meta.WorkerPid)"
-        if ($meta.ErrorMessage) {{ Write-Host "Error Message: $($meta.ErrorMessage)" }}
-    }} catch {{
-        Write-Host "Error reading metadata: $($_.Exception.Message)"
-    }}
-}}
-Write-Host "=== Recent Log Entries (last 30 lines) ==="
-if (Test-Path $logPath) {{
-    $logContent = Get-Content $logPath -ErrorAction SilentlyContinue
-    if ($null -ne $logContent -and $logContent.Count -gt 0) {{
-        $logLines = if ($logContent.Count -gt 30) {{ $logContent[-30..-1] }} else {{ $logContent }}
-        foreach ($line in $logLines) {{ Write-Host $line }}
-    }} else {{
-        Write-Host "Log empty or unreadable"
-    }}
-}} else {{
-    Write-Host "Log file does not exist yet at: $logPath"
-}}
-"#
+fn gather_diagnostics(ssh: &SshClient, worker: &WorkerConfig, kind: WorkerKind) -> String {
+    let script = ps_templates::fill(
+        GATHER_DIAGNOSTICS_PS1,
+        &[
+            ("WORKER_TYPE", kind.as_str()),
+            ("WORKER_NAME", &worker.name),
+        ],
     );
     match ssh.execute_remote_script(worker, &script, false) {
         Ok(o) => o.trim().to_string(),
@@ -266,140 +209,15 @@ pub fn start_worker(
         .collect();
     let payload_base64 = base64::engine::general_purpose::STANDARD.encode(payload_utf16);
 
-    let worker_name = &worker.name;
-    let worker_type = kind.as_str();
-    // Pack params as JSON then UTF-16LE base64 (Avalonia) to avoid argv length issues.
     let json_params = serde_json::json!({
-        "WorkerName": worker_name,
-        "WorkerType": worker_type,
+        "WorkerName": worker.name,
+        "WorkerType": kind.as_str(),
         "PayloadBase64": payload_base64,
     });
     let json_params_b64 = encode_powershell_unicode_base64(&json_params.to_string());
-
-    let ensure_script = format!(
-        r#"
-$ProgressPreference = 'SilentlyContinue'
-$params = ConvertFrom-Json ([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{json_params_b64}')))
-$workerName = $params.WorkerName
-$workerType = $params.WorkerType
-$payloadBase64 = $params.PayloadBase64
-$dataRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'UnifiedWorkers'
-$instanceRoot = Join-Path (Join-Path $dataRoot $workerType) $workerName
-$logsRoot = Join-Path $instanceRoot 'logs'
-$stateRoot = Join-Path $instanceRoot 'state'
-New-Item -ItemType Directory -Path $logsRoot -Force | Out-Null
-New-Item -ItemType Directory -Path $stateRoot -Force | Out-Null
-$logPath = Join-Path $logsRoot 'worker.log'
-$commandPath = Join-Path $stateRoot 'commands.txt'
-$payloadPath = Join-Path $stateRoot 'payload.ps1'
-$payloadBase64Path = Join-Path $stateRoot 'payload.b64'
-if (-not (Test-Path $logPath)) {{ New-Item -Path $logPath -ItemType File -Force | Out-Null }}
-if (-not (Test-Path $commandPath)) {{ New-Item -Path $commandPath -ItemType File -Force | Out-Null }}
-[IO.File]::WriteAllText($payloadBase64Path, $payloadBase64, [System.Text.Encoding]::UTF8)
-$metaPath = Join-Path $instanceRoot 'state\worker-info.json'
-$controllerPath = Join-Path $dataRoot 'controller.ps1'
-
-if (-not (Test-Path $controllerPath)) {{
-    throw "Controller missing at $controllerPath"
-}}
-
-$shouldStart = $true
-if (Test-Path $metaPath) {{
-    try {{
-        $meta = Get-Content $metaPath -Raw | ConvertFrom-Json
-        if ($meta.Status -eq 'running' -and $meta.WorkerPid) {{
-            if (Get-Process -Id $meta.WorkerPid -ErrorAction SilentlyContinue) {{
-                Write-Host "Worker $workerName already running (PID $($meta.WorkerPid))."
-                $shouldStart = $false
-            }}
-        }}
-    }} catch {{
-        Write-Host "Failed to read metadata. Controller will restart worker." -ForegroundColor Yellow
-    }}
-}}
-
-if ($shouldStart) {{
-    $initialMeta = [pscustomobject]@{{
-        WorkerName    = $workerName
-        WorkerType    = $workerType
-        Status        = 'launching'
-        ControllerPid = $null
-        WorkerPid     = $null
-        Restarts      = 0
-        LastExitCode  = $null
-        LogPath       = $logPath
-        CommandPath   = $commandPath
-        PayloadPath   = $payloadPath
-        UpdatedAtUtc  = (Get-Date).ToUniversalTime()
-    }} | ConvertTo-Json -Depth 5
-    $initialMeta | Set-Content -Path $metaPath -Encoding UTF8
-
-    $pwsh = Get-Command pwsh -ErrorAction SilentlyContinue
-    if ($pwsh) {{
-        $psExe = $pwsh.Source
-    }}
-    else {{
-        $psExe = (Get-Command powershell -ErrorAction Stop).Source
-    }}
-
-    $controllerArgs = @(
-        '-NoLogo','-NoProfile','-ExecutionPolicy','Bypass',
-        '-File',"$controllerPath",
-        '-WorkerName',"$workerName",
-        '-WorkerType',"$workerType",
-        '-PayloadBase64Path',"$payloadBase64Path"
-    )
-
-    Write-Host "Attempting to start controller with: $psExe" -ForegroundColor Cyan
-    try {{
-        $controllerProcess = Start-Process -FilePath $psExe -ArgumentList $controllerArgs -WindowStyle Hidden -PassThru -ErrorAction Stop
-        if ($controllerProcess) {{
-            $controllerPid = $controllerProcess.Id
-            Start-Sleep -Milliseconds 500
-            $stillRunning = Get-Process -Id $controllerPid -ErrorAction SilentlyContinue
-            if (-not $stillRunning) {{
-                throw "Controller process (PID: $controllerPid) exited immediately after start"
-            }}
-            $updatedMeta = [pscustomobject]@{{
-                WorkerName    = $workerName
-                WorkerType    = $workerType
-                Status        = 'launching'
-                ControllerPid = $controllerPid
-                WorkerPid     = $null
-                Restarts      = 0
-                LastExitCode  = $null
-                LogPath       = $logPath
-                CommandPath   = $commandPath
-                PayloadPath   = $payloadPath
-                UpdatedAtUtc  = (Get-Date).ToUniversalTime()
-            }} | ConvertTo-Json -Depth 5
-            $updatedMeta | Set-Content -Path $metaPath -Encoding UTF8
-            Start-Sleep -Milliseconds 200
-            Write-Host "Worker $workerName started under controller (PID: $controllerPid)." -ForegroundColor Green
-        }} else {{
-            throw "Start-Process returned null - controller failed to start"
-        }}
-    }} catch {{
-        $errorMsg = $_.Exception.Message
-        $errorMeta = [pscustomobject]@{{
-            WorkerName    = $workerName
-            WorkerType    = $workerType
-            Status        = 'error'
-            ControllerPid = $null
-            WorkerPid     = $null
-            Restarts      = 0
-            LastExitCode  = 1
-            LogPath       = $logPath
-            CommandPath   = $commandPath
-            PayloadPath   = $payloadPath
-            UpdatedAtUtc  = (Get-Date).ToUniversalTime()
-            ErrorMessage  = "Controller startup failed: $errorMsg"
-        }} | ConvertTo-Json -Depth 5
-        $errorMeta | Set-Content -Path $metaPath -Encoding UTF8
-        throw
-    }}
-}}
-"#
+    let ensure_script = ps_templates::fill(
+        START_ENSURE_PS1,
+        &[("JSON_PARAMS_B64", &json_params_b64)],
     );
 
     let ensure_output = match ssh.execute_remote_script(worker, &ensure_script, false) {
@@ -460,18 +278,14 @@ pub fn stop_worker(
     kind: WorkerKind,
 ) -> Result<(), WorkerError> {
     ensure_worker_ready(worker, kind)?;
-    let name = ps_escape_single(&worker.name);
-    let worker_type = kind.as_str();
-    let script = format!(
-        r#"
-$ProgressPreference = 'SilentlyContinue'
-$dataRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'UnifiedWorkers'
-$instanceRoot = Join-Path (Join-Path $dataRoot '{worker_type}') '{name}'
-$commandPath = Join-Path $instanceRoot 'state\commands.txt'
-[IO.File]::WriteAllText($commandPath, 'quit', [System.Text.Encoding]::UTF8)
-Write-Host "Quit command sent to worker {name}."
-"#
+    let script = ps_templates::fill(
+        STOP_WORKER_PS1,
+        &[
+            ("WORKER_TYPE", kind.as_str()),
+            ("WORKER_NAME", &worker.name),
+        ],
     );
+    // Match Avalonia: EncodedCommand for the stop one-liner path.
     let encoded = encode_powershell_unicode_base64(&script);
     let remote = format!(
         "powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand {encoded}"
@@ -489,6 +303,15 @@ mod tests {
         assert!(CONTROLLER_PS1.contains("param("));
         assert!(CONTROLLER_PS1.contains("WorkerName"));
         assert!(CONTROLLER_PS1.contains("commands.txt"));
+    }
+
+    #[test]
+    fn helper_scripts_have_placeholders() {
+        assert!(DEPLOY_CONTROLLER_PS1.contains("@@CONTROLLER_BASE64@@"));
+        assert!(GET_WORKER_STATUS_PS1.contains("@@WORKER_TYPE@@"));
+        assert!(GATHER_DIAGNOSTICS_PS1.contains("@@WORKER_NAME@@"));
+        assert!(START_ENSURE_PS1.contains("@@JSON_PARAMS_B64@@"));
+        assert!(STOP_WORKER_PS1.contains("@@WORKER_NAME@@"));
     }
 
     #[test]
