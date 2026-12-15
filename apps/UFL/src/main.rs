@@ -1,12 +1,13 @@
 //! Unified Farm Launcher desktop shell (egui/eframe; no webview).
-//! SheepIt / Flamenco operation mode, payload preview, OpenSSH Start/Stop/Attach.
+//! SheepIt / Flamenco operation mode, payload preview, OpenSSH Start/Stop/Attach/Flamenco ops.
 
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use eframe::egui;
-use ufl_core::flamenco::{self, FlamencoError};
+use ufl_core::flamenco::{self, FlamencoError, DEFAULT_FLAMENCO_REMOTE_DIR, TASK_TYPE_PRESETS};
+use ufl_core::flamenco_deploy;
 use ufl_core::prefs::{
     self, lines_to_list, list_to_lines, next_worker_id, FlamencoConfig, GlobalSettings, Prefs,
     SheepItConfig, SshConfig, WorkerConfig, WorkerTypeConfig,
@@ -70,11 +71,14 @@ impl OperationMode {
     }
 }
 
-/// Background Start/Stop/Attach result for the UI thread.
+/// Background Start/Stop/Attach / Flamenco deploy result for the UI thread.
 enum JobEvent {
     StartOk { name: String, mode: String },
     StopOk { name: String, mode: String },
     AttachOk { name: String, mode: String },
+    DeployBinariesOk { name: String },
+    DeployYamlOk { name: String },
+    ReviveOk { name: String },
     Failed { action: String, detail: String },
 }
 
@@ -110,8 +114,10 @@ struct SettingsDraft {
     sheep_it_render_key: String,
     render_key_visible: bool,
     jar_urls_edit: String,
+    flamenco_install_root: String,
     flamenco_worker_path: String,
     flamenco_worker_exe: String,
+    flamenco_manager_url: String,
 }
 
 impl SettingsDraft {
@@ -122,8 +128,10 @@ impl SettingsDraft {
             sheep_it_render_key: prefs.global_settings.sheep_it_render_key.clone(),
             render_key_visible: false,
             jar_urls_edit: list_to_lines(&prefs.global_settings.sheepit_jar_urls),
+            flamenco_install_root: prefs.global_settings.flamenco_install_root.clone(),
             flamenco_worker_path: prefs.global_settings.flamenco_worker_path.clone(),
             flamenco_worker_exe: prefs.global_settings.flamenco_worker_exe.clone(),
+            flamenco_manager_url: prefs.global_settings.flamenco_manager_url.clone(),
         }
     }
 
@@ -134,6 +142,8 @@ impl SettingsDraft {
             sheep_it_render_key: self.sheep_it_render_key,
             flamenco_worker_path: self.flamenco_worker_path,
             flamenco_worker_exe: self.flamenco_worker_exe,
+            flamenco_install_root: self.flamenco_install_root,
+            flamenco_manager_url: self.flamenco_manager_url,
         }
     }
 }
@@ -154,6 +164,10 @@ struct WorkerEditDraft {
     has_sheepit: bool,
     sheepit_gpu: String,
     has_flamenco: bool,
+    flamenco_install_dir: String,
+    flamenco_manager_url: String,
+    task_types: Vec<String>,
+    task_type_input: String,
     network_drives: Vec<String>,
     network_paths: Vec<String>,
     drive_input: String,
@@ -184,6 +198,14 @@ impl WorkerEditDraft {
             has_sheepit,
             sheepit_gpu: "OPTIX_0".into(),
             has_flamenco,
+            flamenco_install_dir: String::new(),
+            flamenco_manager_url: String::new(),
+            task_types: if has_flamenco {
+                vec!["misc".into()]
+            } else {
+                Vec::new()
+            },
+            task_type_input: String::new(),
             network_drives: Vec::new(),
             network_paths: Vec::new(),
             drive_input: String::new(),
@@ -208,12 +230,20 @@ impl WorkerEditDraft {
                 }
             })
             .unwrap_or_else(|| "OPTIX_0".into());
-        let (network_drives, network_paths) = worker
-            .worker_types
-            .flamenco
-            .as_ref()
-            .map(|f| (f.network_drives.clone(), f.network_paths.clone()))
+        let flamenco = worker.worker_types.flamenco.as_ref();
+        let network_drives = flamenco
+            .map(|f| f.network_drives.clone())
             .unwrap_or_default();
+        let network_paths = flamenco
+            .map(|f| f.network_paths.clone())
+            .unwrap_or_default();
+        let flamenco_install_dir = flamenco
+            .map(|f| f.install_dir.clone())
+            .unwrap_or_default();
+        let flamenco_manager_url = flamenco
+            .map(|f| f.manager_url.clone())
+            .unwrap_or_default();
+        let task_types = flamenco.map(|f| f.task_types.clone()).unwrap_or_default();
         Self {
             is_new: false,
             edit_index: Some(idx),
@@ -226,7 +256,11 @@ impl WorkerEditDraft {
             ssh_args: worker.ssh.args.clone(),
             has_sheepit,
             sheepit_gpu,
-            has_flamenco: worker.worker_types.flamenco.is_some(),
+            has_flamenco: flamenco.is_some(),
+            flamenco_install_dir,
+            flamenco_manager_url,
+            task_types,
+            task_type_input: String::new(),
             network_drives,
             network_paths,
             drive_input: String::new(),
@@ -259,11 +293,22 @@ impl WorkerEditDraft {
                     Some(FlamencoConfig {
                         network_drives: self.network_drives.clone(),
                         network_paths: self.network_paths.clone(),
+                        install_dir: self.flamenco_install_dir.trim().to_string(),
+                        manager_url: self.flamenco_manager_url.trim().to_string(),
+                        task_types: self.task_types.clone(),
                     })
                 } else {
                     None
                 },
             },
+        }
+    }
+
+    fn toggle_task_type(&mut self, ty: &str) {
+        if let Some(i) = self.task_types.iter().position(|t| t == ty) {
+            self.task_types.remove(i);
+        } else {
+            self.task_types.push(ty.to_string());
         }
     }
 }
@@ -486,11 +531,22 @@ impl UflApp {
                                 );
                             }
                             SettingsTab::Flamenco => {
-                                ui.label("Worker path (on remote hosts):");
-                                ui.text_edit_singleline(&mut draft.flamenco_worker_path);
+                                ui.label("Install root (control PC; source for Deploy binaries):");
+                                ui.text_edit_singleline(&mut draft.flamenco_install_root);
+                                ui.add_space(6.0);
+                                ui.label(format!(
+                                    "Default remote install/cwd (empty = {DEFAULT_FLAMENCO_REMOTE_DIR}):"
+                                ));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut draft.flamenco_worker_path)
+                                        .hint_text(DEFAULT_FLAMENCO_REMOTE_DIR),
+                                );
                                 ui.add_space(6.0);
                                 ui.label("Executable name (empty = flamenco-worker.exe):");
                                 ui.text_edit_singleline(&mut draft.flamenco_worker_exe);
+                                ui.add_space(6.0);
+                                ui.label("Default Manager URL:");
+                                ui.text_edit_singleline(&mut draft.flamenco_manager_url);
                             }
                         }
                         ui.add_space(10.0);
@@ -572,13 +628,47 @@ impl UflApp {
                             WorkerEditTab::Flamenco => {
                                 ui.checkbox(&mut draft.has_flamenco, "Enable Flamenco Worker");
                                 if draft.has_flamenco {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Worker Path is configured in Global Settings.",
+                                    ui.label("Install dir override (empty = Settings default):");
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut draft.flamenco_install_dir,
                                         )
-                                        .small()
-                                        .weak(),
+                                        .hint_text(DEFAULT_FLAMENCO_REMOTE_DIR),
                                     );
+                                    ui.label("Manager URL override (empty = Settings default):");
+                                    ui.text_edit_singleline(&mut draft.flamenco_manager_url);
+                                    ui.add_space(4.0);
+                                    ui.label("task_types:");
+                                    ui.horizontal_wrapped(|ui| {
+                                        for preset in TASK_TYPE_PRESETS {
+                                            let on = draft.task_types.iter().any(|t| t == preset);
+                                            if ui.selectable_label(on, *preset).clicked() {
+                                                draft.toggle_task_type(preset);
+                                            }
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut draft.task_type_input)
+                                                .desired_width(160.0)
+                                                .hint_text("custom type"),
+                                        );
+                                        if ui.button("Add type").clicked() {
+                                            let t = draft.task_type_input.trim().to_string();
+                                            if !t.is_empty()
+                                                && !draft.task_types.iter().any(|x| x == &t)
+                                            {
+                                                draft.task_types.push(t);
+                                                draft.task_type_input.clear();
+                                            }
+                                        }
+                                    });
+                                    if !draft.task_types.is_empty() {
+                                        ui.label(format!(
+                                            "Selected: {}",
+                                            draft.task_types.join(", ")
+                                        ));
+                                    }
                                     ui.add_space(4.0);
                                     ui.label("Network drives:");
                                     Self::ui_string_list(
@@ -702,6 +792,15 @@ impl UflApp {
                 }
                 JobEvent::AttachOk { name, mode } => {
                     self.status = format!("Attach session started for '{name}' ({mode}).");
+                }
+                JobEvent::DeployBinariesOk { name } => {
+                    self.status = format!("Deployed Flamenco binaries to '{name}'.");
+                }
+                JobEvent::DeployYamlOk { name } => {
+                    self.status = format!("Deployed flamenco-worker.yaml to '{name}'.");
+                }
+                JobEvent::ReviveOk { name } => {
+                    self.status = format!("Revived Flamenco worker '{name}'.");
                 }
                 JobEvent::Failed { action, detail } => {
                     self.status = format!("Failed to {action} worker: {detail}");
@@ -843,6 +942,97 @@ impl UflApp {
                 },
                 Err(e) => JobEvent::Failed {
                     action: "attach".into(),
+                    detail: e.to_string(),
+                },
+            });
+        });
+    }
+
+    /// Shared gates for Flamenco-only remote ops (deploy / revive).
+    fn prepare_flamenco_job(&mut self, action: &str) -> Option<(WorkerConfig, GlobalSettings)> {
+        if self.job_busy {
+            self.status = "A remote job is already running.".into();
+            return None;
+        }
+        self.apply_editor_to_active();
+        let Some(idx) = self.active else {
+            self.status = format!("Select a worker to {action}.");
+            return None;
+        };
+        let Some(worker) = self.prefs.workers.get(idx).cloned() else {
+            return None;
+        };
+        if !flamenco::is_flamenco_worker(&worker) {
+            self.status = format!("Worker '{}' does not have Flamenco configured.", worker.name);
+            return None;
+        }
+        if worker.ssh.host.trim().is_empty() {
+            self.status = "SSH host is empty.".into();
+            return None;
+        }
+        Some((worker, self.prefs.global_settings.clone()))
+    }
+
+    fn deploy_flamenco_binaries_active(&mut self) {
+        let Some((worker, global)) = self.prepare_flamenco_job("deploy binaries") else {
+            return;
+        };
+        let tx = self.job_tx.clone();
+        self.job_busy = true;
+        self.status = format!("Deploying Flamenco binaries to '{}'...", worker.name);
+        thread::spawn(move || {
+            let ssh = SshClient::new();
+            let result = flamenco_deploy::deploy_flamenco_binaries(&ssh, &worker, &global);
+            let _ = tx.send(match result {
+                Ok(()) => JobEvent::DeployBinariesOk {
+                    name: worker.name,
+                },
+                Err(e) => JobEvent::Failed {
+                    action: "deploy binaries for".into(),
+                    detail: e.to_string(),
+                },
+            });
+        });
+    }
+
+    fn deploy_flamenco_yaml_active(&mut self) {
+        let Some((worker, global)) = self.prepare_flamenco_job("deploy YAML") else {
+            return;
+        };
+        let tx = self.job_tx.clone();
+        self.job_busy = true;
+        self.status = format!("Deploying flamenco-worker.yaml to '{}'...", worker.name);
+        thread::spawn(move || {
+            let ssh = SshClient::new();
+            let result = flamenco_deploy::deploy_flamenco_yaml(&ssh, &worker, &global);
+            let _ = tx.send(match result {
+                Ok(()) => JobEvent::DeployYamlOk {
+                    name: worker.name,
+                },
+                Err(e) => JobEvent::Failed {
+                    action: "deploy YAML for".into(),
+                    detail: e.to_string(),
+                },
+            });
+        });
+    }
+
+    fn revive_flamenco_active(&mut self) {
+        let Some((worker, global)) = self.prepare_flamenco_job("revive") else {
+            return;
+        };
+        let tx = self.job_tx.clone();
+        self.job_busy = true;
+        self.status = format!("Reviving Flamenco worker '{}'...", worker.name);
+        thread::spawn(move || {
+            let ssh = SshClient::new();
+            let result = flamenco_deploy::revive_flamenco_worker(&ssh, &worker, &global);
+            let _ = tx.send(match result {
+                Ok(()) => JobEvent::ReviveOk {
+                    name: worker.name,
+                },
+                Err(e) => JobEvent::Failed {
+                    action: "revive".into(),
                     detail: e.to_string(),
                 },
             });
@@ -1211,9 +1401,23 @@ impl UflApp {
         match self.operation_mode {
             OperationMode::Flamenco => {
                 ui.heading("Flamenco (global)");
-                ui.label("Worker install directory on remote hosts:");
+                ui.label("Install root (control PC):");
                 if ui
-                    .text_edit_singleline(&mut self.prefs.global_settings.flamenco_worker_path)
+                    .text_edit_singleline(&mut self.prefs.global_settings.flamenco_install_root)
+                    .changed()
+                {
+                    self.refresh_payload_preview();
+                }
+                ui.label(format!(
+                    "Default remote install/cwd (empty = {DEFAULT_FLAMENCO_REMOTE_DIR}):"
+                ));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(
+                            &mut self.prefs.global_settings.flamenco_worker_path,
+                        )
+                        .hint_text(DEFAULT_FLAMENCO_REMOTE_DIR),
+                    )
                     .changed()
                 {
                     self.refresh_payload_preview();
@@ -1221,6 +1425,13 @@ impl UflApp {
                 ui.label("Executable name (empty = flamenco-worker.exe):");
                 if ui
                     .text_edit_singleline(&mut self.prefs.global_settings.flamenco_worker_exe)
+                    .changed()
+                {
+                    self.refresh_payload_preview();
+                }
+                ui.label("Default Manager URL:");
+                if ui
+                    .text_edit_singleline(&mut self.prefs.global_settings.flamenco_manager_url)
                     .changed()
                 {
                     self.refresh_payload_preview();
@@ -1423,6 +1634,34 @@ impl eframe::App for UflApp {
                     {
                         self.attach_active_worker();
                     }
+                    let flamenco_ops = self.active.is_some()
+                        && self
+                            .active
+                            .and_then(|i| self.prefs.workers.get(i))
+                            .is_some_and(flamenco::is_flamenco_worker);
+                    ui.add_enabled_ui(flamenco_ops, |ui| {
+                        if ui
+                            .button("Deploy binaries")
+                            .on_hover_text("Copy Flamenco exe + tools from install root to remote cwd")
+                            .clicked()
+                        {
+                            self.deploy_flamenco_binaries_active();
+                        }
+                        if ui
+                            .button("Deploy YAML")
+                            .on_hover_text("Write flamenco-worker.yaml (manager URL + task_types)")
+                            .clicked()
+                        {
+                            self.deploy_flamenco_yaml_active();
+                        }
+                        if ui
+                            .button("Revive")
+                            .on_hover_text("Force-stop, redeploy YAML, and start Flamenco worker")
+                            .clicked()
+                        {
+                            self.revive_flamenco_active();
+                        }
+                    });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui

@@ -1,19 +1,39 @@
-//! Flamenco worker payload generation (local only; SSH deploy comes later).
+//! Flamenco worker payload generation and YAML helpers.
 //!
 //! Builds a Windows PowerShell script that clears configured `net use` mappings,
-//! cds to the configured worker install dir, and runs the worker executable.
+//! cds to the resolved remote install dir, and runs the worker executable.
+//! Per-worker YAML (`task_types`) is owned by UFL until Flamenco Worker API lands.
 
 use crate::prefs::{FlamencoConfig, GlobalSettings, WorkerConfig};
 
 /// Default worker binary name when prefs leave `flamenco_worker_exe` empty.
 pub const DEFAULT_WORKER_EXE: &str = "flamenco-worker.exe";
 
-/// Why a Flamenco payload cannot be built.
+/// Default remote install/cwd when neither worker nor global path is set.
+pub const DEFAULT_FLAMENCO_REMOTE_DIR: &str = r"C:\Program Files\Blender Foundation\Flamenco";
+
+/// Common capability task types (GigaMux / farm routing); custom values still allowed in UI.
+pub const TASK_TYPE_PRESETS: &[&str] = &[
+    "misc",
+    "nvenc",
+    "nvenc-turing",
+    "nvenc-ampere",
+    "nvenc-ada",
+    "qsv",
+    "vmaf",
+    "cpu",
+];
+
+/// Why a Flamenco payload / YAML cannot be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlamencoError {
     NotConfigured,
     MissingWorkerPath,
     MissingWorkerName,
+    MissingManagerUrl,
+    MissingTaskTypes,
+    MissingInstallRoot,
+    LocalExeMissing { path: String },
 }
 
 impl std::fmt::Display for FlamencoError {
@@ -21,26 +41,39 @@ impl std::fmt::Display for FlamencoError {
         match self {
             Self::NotConfigured => write!(f, "worker has no Flamenco configuration"),
             Self::MissingWorkerPath => {
-                write!(f, "global flamencoWorkerPath is empty")
+                write!(f, "Flamenco remote install path is empty")
             }
             Self::MissingWorkerName => write!(f, "worker name is empty"),
+            Self::MissingManagerUrl => write!(f, "Flamenco manager URL is empty"),
+            Self::MissingTaskTypes => {
+                write!(f, "Flamenco task_types is empty; edit the worker before deploying YAML")
+            }
+            Self::MissingInstallRoot => {
+                write!(f, "flamencoInstallRoot is empty (control-side Flamenco distribution)")
+            }
+            Self::LocalExeMissing { path } => {
+                write!(f, "Flamenco worker exe not found under install root: {path}")
+            }
         }
     }
 }
 
 impl std::error::Error for FlamencoError {}
 
-/// Resolved Flamenco install settings used for payload generation.
+/// Resolved Flamenco settings for payload generation and deploy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlamencoResolved {
+    /// Remote install/cwd on the worker host.
     pub worker_path: String,
     pub worker_exe: String,
     pub network_drives: Vec<String>,
     pub network_paths: Vec<String>,
+    pub manager_url: String,
+    pub task_types: Vec<String>,
 }
 
 impl FlamencoResolved {
-    /// Resolve path/exe/drives from prefs; errors if Flamenco is missing or path empty.
+    /// Resolve path/exe/drives/manager/types from prefs.
     pub fn from_prefs(
         worker: &WorkerConfig,
         global: &GlobalSettings,
@@ -51,25 +84,55 @@ impl FlamencoResolved {
         if worker.name.trim().is_empty() {
             return Err(FlamencoError::MissingWorkerName);
         }
-        let worker_path = global.flamenco_worker_path.trim();
+        let worker_path = resolve_remote_dir(flamenco, global);
         if worker_path.is_empty() {
             return Err(FlamencoError::MissingWorkerPath);
         }
-        let worker_exe = {
-            let exe = global.flamenco_worker_exe.trim();
-            if exe.is_empty() {
-                DEFAULT_WORKER_EXE.to_string()
-            } else {
-                exe.to_string()
-            }
-        };
+        let worker_exe = resolve_exe(global);
+        let manager_url = resolve_manager_url(flamenco, global);
         Ok(Self {
-            worker_path: worker_path.to_string(),
+            worker_path,
             worker_exe,
             network_drives: non_empty_lines(&flamenco.network_drives),
             network_paths: non_empty_lines(&flamenco.network_paths),
+            manager_url,
+            task_types: non_empty_lines(&flamenco.task_types),
         })
     }
+}
+
+/// Remote cwd: per-worker `install_dir`, else global path, else Program Files default.
+pub fn resolve_remote_dir(flamenco: &FlamencoConfig, global: &GlobalSettings) -> String {
+    let override_dir = flamenco.install_dir.trim();
+    if !override_dir.is_empty() {
+        return override_dir.to_string();
+    }
+    let global_dir = global.flamenco_worker_path.trim();
+    if !global_dir.is_empty() {
+        return global_dir.to_string();
+    }
+    DEFAULT_FLAMENCO_REMOTE_DIR.to_string()
+}
+
+fn resolve_exe(global: &GlobalSettings) -> String {
+    let exe = global.flamenco_worker_exe.trim();
+    if exe.is_empty() {
+        DEFAULT_WORKER_EXE.to_string()
+    } else {
+        exe.to_string()
+    }
+}
+
+fn resolve_manager_url(flamenco: &FlamencoConfig, global: &GlobalSettings) -> String {
+    let override_url = flamenco.manager_url.trim();
+    if !override_url.is_empty() {
+        return override_url.trim_end_matches('/').to_string();
+    }
+    global
+        .flamenco_manager_url
+        .trim()
+        .trim_end_matches('/')
+        .to_string()
 }
 
 fn non_empty_lines(items: &[String]) -> Vec<String> {
@@ -165,6 +228,47 @@ catch {{
     )
 }
 
+/// Body of per-worker `flamenco-worker.yaml` (GigaMux export parity).
+pub fn render_worker_yaml(manager_url: &str, task_types: &[String]) -> Result<String, FlamencoError> {
+    let url = manager_url.trim().trim_end_matches('/');
+    if url.is_empty() {
+        return Err(FlamencoError::MissingManagerUrl);
+    }
+    let types: Vec<&str> = task_types
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if types.is_empty() {
+        return Err(FlamencoError::MissingTaskTypes);
+    }
+    let mut s = String::from(
+        "# UFL-generated Flamenco Worker config.\n\
+         # Written to flamenco-worker.yaml in this worker's install directory.\n\
+         # Do not share one cwd/yaml across multiple workers.\n\n",
+    );
+    s.push_str("manager_url: ");
+    s.push_str(url);
+    s.push('\n');
+    s.push_str("task_types:\n");
+    for t in types {
+        s.push_str("  - ");
+        s.push_str(t);
+        s.push('\n');
+    }
+    s.push_str("restart_exit_code: 47\n");
+    Ok(s)
+}
+
+/// Render YAML from resolved worker prefs.
+pub fn render_worker_yaml_from_prefs(
+    worker: &WorkerConfig,
+    global: &GlobalSettings,
+) -> Result<String, FlamencoError> {
+    let resolved = FlamencoResolved::from_prefs(worker, global)?;
+    render_worker_yaml(&resolved.manager_url, &resolved.task_types)
+}
+
 /// True when the worker has a Flamenco type block (even if incomplete).
 pub fn is_flamenco_worker(worker: &WorkerConfig) -> bool {
     worker.worker_types.flamenco.is_some()
@@ -203,6 +307,9 @@ mod tests {
                 flamenco: Some(FlamencoConfig {
                     network_drives: vec!["Z:".into(), "".into()],
                     network_paths: vec![r"\\fileserver\share".into()],
+                    install_dir: String::new(),
+                    manager_url: String::new(),
+                    task_types: vec!["misc".into(), "cpu".into()],
                 }),
             },
         }
@@ -212,6 +319,7 @@ mod tests {
         GlobalSettings {
             flamenco_worker_path: r"C:\Flamenco".into(),
             flamenco_worker_exe: String::new(),
+            flamenco_manager_url: "http://manager:8080/".into(),
             ..GlobalSettings::default()
         }
     }
@@ -228,13 +336,20 @@ mod tests {
     }
 
     #[test]
-    fn missing_path_errors() {
+    fn empty_global_path_falls_back_to_program_files() {
         let mut global = sample_global();
         global.flamenco_worker_path.clear();
-        assert_eq!(
-            build_payload(&sample_worker(), &global),
-            Err(FlamencoError::MissingWorkerPath)
-        );
+        let resolved = FlamencoResolved::from_prefs(&sample_worker(), &global).expect("ok");
+        assert_eq!(resolved.worker_path, DEFAULT_FLAMENCO_REMOTE_DIR);
+    }
+
+    #[test]
+    fn worker_install_dir_overrides_global() {
+        let mut worker = sample_worker();
+        let f = worker.worker_types.flamenco.as_mut().unwrap();
+        f.install_dir = r"D:\LocalFlamenco".into();
+        let resolved = FlamencoResolved::from_prefs(&worker, &sample_global()).expect("ok");
+        assert_eq!(resolved.worker_path, r"D:\LocalFlamenco");
     }
 
     #[test]
@@ -254,5 +369,26 @@ mod tests {
         let script = build_payload(&sample_worker(), &global).expect("payload");
         assert!(script.contains("flamenco-worker"));
         assert!(!script.contains("flamenco-worker.exe"));
+    }
+
+    #[test]
+    fn yaml_renderer_matches_shape() {
+        let yaml = render_worker_yaml("http://manager:8080/", &["misc".into(), "nvenc".into()])
+            .expect("yaml");
+        assert!(yaml.contains("manager_url: http://manager:8080\n"));
+        assert!(yaml.contains("task_types:\n  - misc\n  - nvenc\n"));
+        assert!(yaml.contains("restart_exit_code: 47\n"));
+    }
+
+    #[test]
+    fn yaml_requires_manager_and_types() {
+        assert_eq!(
+            render_worker_yaml("", &["misc".into()]),
+            Err(FlamencoError::MissingManagerUrl)
+        );
+        assert_eq!(
+            render_worker_yaml("http://m", &[]),
+            Err(FlamencoError::MissingTaskTypes)
+        );
     }
 }

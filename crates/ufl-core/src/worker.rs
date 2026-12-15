@@ -93,7 +93,14 @@ impl From<SshError> for WorkerError {
     }
 }
 
-fn ensure_worker_ready(worker: &WorkerConfig, kind: WorkerKind) -> Result<(), WorkerError> {
+impl From<flamenco::FlamencoError> for WorkerError {
+    fn from(value: flamenco::FlamencoError) -> Self {
+        Self::Payload(value.to_string())
+    }
+}
+
+/// Ensure SSH host/name and that `kind` is configured on the worker.
+pub fn ensure_worker_ready(worker: &WorkerConfig, kind: WorkerKind) -> Result<(), WorkerError> {
     if worker.ssh.host.trim().is_empty() {
         return Err(WorkerError::EmptyHost);
     }

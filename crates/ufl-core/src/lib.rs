@@ -1,6 +1,7 @@
 //! UFL core - prefs, payloads, and OpenSSH worker control (no UI).
 
 pub mod flamenco;
+pub mod flamenco_deploy;
 pub mod prefs;
 pub mod ps_templates;
 pub mod sheepit;
@@ -9,7 +10,11 @@ pub mod worker;
 
 pub use flamenco::{
     build_payload as build_flamenco_payload, ensure_flamenco, flamenco_workers, is_flamenco_worker,
-    FlamencoError, FlamencoResolved, DEFAULT_WORKER_EXE,
+    render_worker_yaml, render_worker_yaml_from_prefs, FlamencoError, FlamencoResolved,
+    DEFAULT_FLAMENCO_REMOTE_DIR, DEFAULT_WORKER_EXE, TASK_TYPE_PRESETS,
+};
+pub use flamenco_deploy::{
+    deploy_flamenco_binaries, deploy_flamenco_yaml, revive_flamenco_worker,
 };
 pub use prefs::{
     app_root, ensure_logs_dir, lines_to_list, list_to_lines, load, load_from_path, logs_dir,

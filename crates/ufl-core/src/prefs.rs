@@ -98,6 +98,15 @@ pub struct FlamencoConfig {
     pub network_drives: Vec<String>,
     #[serde(default)]
     pub network_paths: Vec<String>,
+    /// Optional remote install/cwd override; empty uses global `flamenco_worker_path`.
+    #[serde(default)]
+    pub install_dir: String,
+    /// Optional Manager URL override; empty uses global `flamenco_manager_url`.
+    #[serde(default)]
+    pub manager_url: String,
+    /// Capability task types for `flamenco-worker.yaml` (misc, nvenc, cpu, …).
+    #[serde(default)]
+    pub task_types: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,12 +119,18 @@ pub struct GlobalSettings {
     pub sheep_it_username: String,
     #[serde(default)]
     pub sheep_it_render_key: String,
-    /// Directory that contains the Flamenco worker binary on the remote host.
+    /// Default remote Flamenco install/cwd (Program Files path unless overridden per worker).
     #[serde(default)]
     pub flamenco_worker_path: String,
     /// Worker executable file name; empty means [`crate::flamenco::DEFAULT_WORKER_EXE`].
     #[serde(default)]
     pub flamenco_worker_exe: String,
+    /// Local Flamenco distribution on the UFL control PC (source for binary deploy).
+    #[serde(default)]
+    pub flamenco_install_root: String,
+    /// Default Flamenco Manager URL written into worker YAML.
+    #[serde(default)]
+    pub flamenco_manager_url: String,
 }
 
 fn default_sheepit_jar_urls() -> Vec<String> {
@@ -133,6 +148,8 @@ impl Default for GlobalSettings {
             sheep_it_render_key: String::new(),
             flamenco_worker_path: String::new(),
             flamenco_worker_exe: String::new(),
+            flamenco_install_root: String::new(),
+            flamenco_manager_url: String::new(),
         }
     }
 }
@@ -284,6 +301,9 @@ mod tests {
                     flamenco: Some(FlamencoConfig {
                         network_drives: vec!["Z:".into()],
                         network_paths: vec![r"\\server\share".into()],
+                        install_dir: String::new(),
+                        manager_url: String::new(),
+                        task_types: vec!["misc".into(), "cpu".into()],
                     }),
                 },
             }],
@@ -291,6 +311,8 @@ mod tests {
                 sheep_it_username: "user".into(),
                 sheep_it_render_key: "key".into(),
                 flamenco_worker_path: r"C:\flamenco".into(),
+                flamenco_install_root: r"D:\FlamencoDist".into(),
+                flamenco_manager_url: "http://manager:8080/".into(),
                 ..GlobalSettings::default()
             },
         };
