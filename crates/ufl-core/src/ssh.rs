@@ -26,6 +26,8 @@ pub enum SshError {
     Io(std::io::Error),
     CommandFailed { exit_code: i32, detail: String },
     EmptyLocalAppData { worker: String },
+    /// Unix: no `$TERMINAL` / known emulator to host an interactive Attach session.
+    NoTerminal,
 }
 
 impl std::fmt::Display for SshError {
@@ -38,6 +40,10 @@ impl std::fmt::Display for SshError {
             Self::EmptyLocalAppData { worker } => {
                 write!(f, "Unable to read LocalAppData path on {worker}")
             }
+            Self::NoTerminal => write!(
+                f,
+                "No terminal emulator found for Attach; set $TERMINAL or install x-terminal-emulator"
+            ),
         }
     }
 }
@@ -272,6 +278,102 @@ impl SshClient {
         run_capture(scp_exe(), &args, None, false)?;
         Ok(())
     }
+
+    /// Open an interactive SSH session running `remote_command` (Avalonia Attach).
+    ///
+    /// Forces a PTY (`-t`) so remote PowerShell can interact. Does not wait for exit.
+    pub fn start_interactive_ssh(
+        &self,
+        worker: &WorkerConfig,
+        remote_command: &str,
+    ) -> Result<(), SshError> {
+        let mut parts = Self::parts_for(worker);
+        // Attach always needs a TTY even if ssh.args omitted -t.
+        parts.request_pty = true;
+        let mut args = Self::build_ssh_args(&parts, true);
+        args.push(remote_command.to_string());
+        spawn_interactive_ssh(ssh_exe(), &args)
+    }
+}
+
+fn spawn_interactive_ssh(exe: &str, args: &[String]) -> Result<(), SshError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let mut cmd = Command::new(exe);
+        cmd.args(args)
+            .current_dir(home_dir())
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .creation_flags(CREATE_NEW_CONSOLE);
+        cmd.spawn()?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        // Prefer $TERMINAL -e ssh ..., then common emulators; never block the GUI.
+        let ssh_cmdline = {
+            let mut parts = vec![shell_quote(exe)];
+            for a in args {
+                parts.push(shell_quote(a));
+            }
+            parts.join(" ")
+        };
+
+        if let Ok(term) = std::env::var("TERMINAL") {
+            if !term.trim().is_empty() {
+                let mut cmd = Command::new(term.trim());
+                cmd.arg("-e").arg("sh").arg("-c").arg(&ssh_cmdline);
+                cmd.current_dir(home_dir());
+                match cmd.spawn() {
+                    Ok(_) => return Ok(()),
+                    Err(_) => { /* try fallbacks */ }
+                }
+            }
+        }
+
+        for candidate in [
+            "x-terminal-emulator",
+            "kitty",
+            "alacritty",
+            "wezterm",
+            "ghostty",
+            "konsole",
+            "gnome-terminal",
+        ] {
+            let mut cmd = Command::new(candidate);
+            // gnome-terminal wants --; others usually accept -e.
+            if candidate == "gnome-terminal" {
+                cmd.arg("--").arg("sh").arg("-c").arg(&ssh_cmdline);
+            } else if candidate == "wezterm" {
+                cmd.arg("start").arg("--").arg("sh").arg("-c").arg(&ssh_cmdline);
+            } else {
+                cmd.arg("-e").arg("sh").arg("-c").arg(&ssh_cmdline);
+            }
+            cmd.current_dir(home_dir());
+            if cmd.spawn().is_ok() {
+                return Ok(());
+            }
+        }
+
+        Err(SshError::NoTerminal)
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".into();
+    }
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_./:@=".contains(c))
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// UTF-16LE + Base64 for PowerShell `-EncodedCommand` (Avalonia `Encoding.Unicode`).
@@ -376,6 +478,19 @@ mod tests {
         assert!(args.contains(&"-T".to_string()));
         assert!(args.windows(2).any(|w| w[0] == "-p" && w[1] == "22"));
         assert_eq!(args.last().map(String::as_str), Some("h"));
+    }
+
+    #[test]
+    fn build_ssh_args_interactive_pty() {
+        let parts = SshConnectionParts {
+            host: "h".into(),
+            options: vec![],
+            port: None,
+            request_pty: true,
+        };
+        let args = SshClient::build_ssh_args(&parts, true);
+        assert!(args.contains(&"-t".to_string()));
+        assert!(!args.contains(&"-T".to_string()));
     }
 
     #[test]

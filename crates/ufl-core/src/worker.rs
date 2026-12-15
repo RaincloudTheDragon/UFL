@@ -19,6 +19,9 @@ const GET_WORKER_STATUS_PS1: &str = include_str!("../scripts/get_worker_status.p
 const GATHER_DIAGNOSTICS_PS1: &str = include_str!("../scripts/gather_diagnostics.ps1");
 const START_ENSURE_PS1: &str = include_str!("../scripts/start_ensure.ps1");
 const STOP_WORKER_PS1: &str = include_str!("../scripts/stop_worker.ps1");
+/// Log-tail helper deployed as UnifiedWorkers/attach-helper.ps1.
+const ATTACH_HELPER_PS1: &str = include_str!("../scripts/remote_worker_attach.ps1");
+const DEPLOY_ATTACH_HELPER_PS1: &str = include_str!("../scripts/deploy_attach_helper.ps1");
 
 /// Worker backend type string used on the remote (`sheepit` / `flamenco`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +135,40 @@ pub fn deploy_controller(ssh: &SshClient, worker: &WorkerConfig) -> Result<(), W
     let b64 = base64::engine::general_purpose::STANDARD.encode(CONTROLLER_PS1.as_bytes());
     let script = ps_templates::fill(DEPLOY_CONTROLLER_PS1, &[("CONTROLLER_BASE64", &b64)]);
     ssh.execute_remote_script(worker, &script, false)?;
+    Ok(())
+}
+
+/// Deploy embedded attach-helper.ps1 to remote `%LocalAppData%\UnifiedWorkers`.
+pub fn deploy_attach_helper(ssh: &SshClient, worker: &WorkerConfig) -> Result<(), WorkerError> {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(ATTACH_HELPER_PS1.as_bytes());
+    let script = ps_templates::fill(DEPLOY_ATTACH_HELPER_PS1, &[("ATTACH_HELPER_BASE64", &b64)]);
+    ssh.execute_remote_script(worker, &script, false)?;
+    Ok(())
+}
+
+/// Deploy attach helper and open an interactive SSH log session (Avalonia `AttachToWorkerAsync`).
+pub fn attach_worker(
+    ssh: &SshClient,
+    worker: &WorkerConfig,
+    kind: WorkerKind,
+) -> Result<(), WorkerError> {
+    ensure_worker_ready(worker, kind)?;
+    deploy_attach_helper(ssh, worker)?;
+
+    let remote_base = ssh.worker_base_path(worker)?;
+    // Remote is Windows; keep backslashes for PowerShell -Command quoting.
+    let remote_helper = format!(
+        "{}\\attach-helper.ps1",
+        remote_base.to_string_lossy().trim_end_matches(['\\', '/']).replace('/', "\\")
+    );
+    let escaped_helper = remote_helper.replace('\'', "''");
+    // Match Avalonia: -Command "& '…\attach-helper.ps1' -WorkerName "…" -WorkerType "…""
+    let remote_cmd = format!(
+        "powershell.exe -NoLogo -NoProfile -NoExit -ExecutionPolicy Bypass -Command \"& '{escaped_helper}' -WorkerName \"{}\" -WorkerType \"{}\"\"",
+        worker.name,
+        kind.as_str()
+    );
+    ssh.start_interactive_ssh(worker, &remote_cmd)?;
     Ok(())
 }
 
@@ -312,6 +349,15 @@ mod tests {
         assert!(GATHER_DIAGNOSTICS_PS1.contains("@@WORKER_NAME@@"));
         assert!(START_ENSURE_PS1.contains("@@JSON_PARAMS_B64@@"));
         assert!(STOP_WORKER_PS1.contains("@@WORKER_NAME@@"));
+        assert!(DEPLOY_ATTACH_HELPER_PS1.contains("@@ATTACH_HELPER_BASE64@@"));
+    }
+
+    #[test]
+    fn attach_helper_script_is_embedded() {
+        assert!(ATTACH_HELPER_PS1.contains("param("));
+        assert!(ATTACH_HELPER_PS1.contains("WorkerName"));
+        assert!(ATTACH_HELPER_PS1.contains("WorkerType"));
+        assert!(ATTACH_HELPER_PS1.contains("Attach session"));
     }
 
     #[test]

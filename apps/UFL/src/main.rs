@@ -1,5 +1,5 @@
 //! Unified Farm Launcher desktop shell (egui/eframe; no webview).
-//! SheepIt / Flamenco operation mode, payload preview, OpenSSH Start/Stop.
+//! SheepIt / Flamenco operation mode, payload preview, OpenSSH Start/Stop/Attach.
 
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -70,10 +70,11 @@ impl OperationMode {
     }
 }
 
-/// Background Start/Stop result for the UI thread.
+/// Background Start/Stop/Attach result for the UI thread.
 enum JobEvent {
     StartOk { name: String, mode: String },
     StopOk { name: String, mode: String },
+    AttachOk { name: String, mode: String },
     Failed { action: String, detail: String },
 }
 
@@ -105,7 +106,7 @@ struct UflApp {
     /// SheepIt JAR URL list (global) multiline buffer.
     jar_urls_edit: String,
     payload_preview: String,
-    /// In-flight Start/Stop (blocks overlapping jobs).
+    /// In-flight Start/Stop/Attach (blocks overlapping remote jobs).
     job_busy: bool,
     job_tx: Sender<JobEvent>,
     job_rx: Receiver<JobEvent>,
@@ -152,6 +153,9 @@ impl UflApp {
                 JobEvent::StopOk { name, mode } => {
                     self.status = format!("Stop command sent to worker '{name}' ({mode}).");
                 }
+                JobEvent::AttachOk { name, mode } => {
+                    self.status = format!("Attach session started for '{name}' ({mode}).");
+                }
                 JobEvent::Failed { action, detail } => {
                     self.status = format!("Failed to {action} worker: {detail}");
                 }
@@ -164,7 +168,7 @@ impl UflApp {
 
     fn start_active_worker(&mut self) {
         if self.job_busy {
-            self.status = "A Start/Stop job is already running.".into();
+            self.status = "A remote job is already running.".into();
             return;
         }
         self.apply_editor_to_active();
@@ -210,7 +214,7 @@ impl UflApp {
 
     fn stop_active_worker(&mut self) {
         if self.job_busy {
-            self.status = "A Start/Stop job is already running.".into();
+            self.status = "A remote job is already running.".into();
             return;
         }
         self.apply_editor_to_active();
@@ -247,6 +251,51 @@ impl UflApp {
                 },
                 Err(e) => JobEvent::Failed {
                     action: "stop".into(),
+                    detail: e.to_string(),
+                },
+            });
+        });
+    }
+
+    fn attach_active_worker(&mut self) {
+        if self.job_busy {
+            self.status = "A remote job is already running.".into();
+            return;
+        }
+        self.apply_editor_to_active();
+        let Some(idx) = self.active else {
+            self.status = "Select a worker to attach.".into();
+            return;
+        };
+        let Some(worker) = self.prefs.workers.get(idx).cloned() else {
+            return;
+        };
+        let kind = self.operation_mode.worker_kind();
+        let mode_name = self.operation_mode.display_name().to_string();
+        if !self.active_supports_mode() {
+            self.status = format!(
+                "Worker '{}' does not have {mode_name} configured.",
+                worker.name
+            );
+            return;
+        }
+        if worker.ssh.host.trim().is_empty() {
+            self.status = "SSH host is empty.".into();
+            return;
+        }
+        let tx = self.job_tx.clone();
+        self.job_busy = true;
+        self.status = format!("Attaching to {} on '{}'...", mode_name, worker.name);
+        thread::spawn(move || {
+            let ssh = SshClient::new();
+            let result = worker::attach_worker(&ssh, &worker, kind);
+            let _ = tx.send(match result {
+                Ok(()) => JobEvent::AttachOk {
+                    name: worker.name,
+                    mode: mode_name,
+                },
+                Err(e) => JobEvent::Failed {
+                    action: "attach".into(),
                     detail: e.to_string(),
                 },
             });
@@ -811,6 +860,13 @@ impl eframe::App for UflApp {
                     if ui.button("Stop").on_hover_text("Stop active worker for current mode").clicked()
                     {
                         self.stop_active_worker();
+                    }
+                    if ui
+                        .button("Attach")
+                        .on_hover_text("Open interactive SSH log session for current mode")
+                        .clicked()
+                    {
+                        self.attach_active_worker();
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

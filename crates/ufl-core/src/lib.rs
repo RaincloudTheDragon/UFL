@@ -22,5 +22,6 @@ pub use sheepit::{
 };
 pub use ssh::{encode_powershell_unicode_base64, SshClient, SshConnectionParts, SshError};
 pub use worker::{
-    deploy_controller, start_worker, stop_worker, WorkerError, WorkerKind, WorkerStatus,
+    attach_worker, deploy_attach_helper, deploy_controller, start_worker, stop_worker, WorkerError,
+    WorkerKind, WorkerStatus,
 };
