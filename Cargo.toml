@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/UnifiedFarmLauncher",
+    "crates/ufl-core",
+]
+default-members = ["apps/UnifiedFarmLauncher"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+publish = false
+
+[workspace.dependencies]
+ufl-core = { path = "crates/ufl-core" }
+eframe = "0.37"
+egui = "0.37"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "6"

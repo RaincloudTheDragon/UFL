@@ -1,0 +1,16 @@
+[package]
+name = "UnifiedFarmLauncher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Unified Farm Launcher desktop shell (egui/eframe)"
+
+[[bin]]
+name = "UnifiedFarmLauncher"
+path = "src/main.rs"
+
+[dependencies]
+ufl-core = { workspace = true }
+eframe = { workspace = true }
+egui = { workspace = true }
