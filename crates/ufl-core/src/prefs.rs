@@ -110,8 +110,12 @@ pub struct GlobalSettings {
     pub sheep_it_username: String,
     #[serde(default)]
     pub sheep_it_render_key: String,
+    /// Directory that contains the Flamenco worker binary on the remote host.
     #[serde(default)]
     pub flamenco_worker_path: String,
+    /// Worker executable file name; empty means [`crate::flamenco::DEFAULT_WORKER_EXE`].
+    #[serde(default)]
+    pub flamenco_worker_exe: String,
 }
 
 fn default_sheepit_jar_urls() -> Vec<String> {
@@ -128,8 +132,27 @@ impl Default for GlobalSettings {
             sheep_it_username: String::new(),
             sheep_it_render_key: String::new(),
             flamenco_worker_path: String::new(),
+            flamenco_worker_exe: String::new(),
         }
     }
+}
+
+/// Next unused positive worker id.
+pub fn next_worker_id(workers: &[WorkerConfig]) -> i32 {
+    workers.iter().map(|w| w.id).max().unwrap_or(0).saturating_add(1)
+}
+
+/// Parse a multiline editor buffer into trimmed non-empty entries.
+pub fn lines_to_list(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Join list entries for a multiline editor (one per line).
+pub fn list_to_lines(items: &[String]) -> String {
+    items.join("\n")
 }
 
 /// App config root - Windows: `%AppData%\UFL\config`.
