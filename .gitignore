@@ -1,0 +1,22 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Local scratch
+logs/
+tmp/
+
+# IDE / editor
+.idea/
+.vscode/
+.specstory/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+.cursorindexingignore
