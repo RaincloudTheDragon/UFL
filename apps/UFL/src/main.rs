@@ -8,8 +8,8 @@ use std::thread;
 use eframe::egui;
 use ufl_core::flamenco::{self, FlamencoError};
 use ufl_core::prefs::{
-    self, lines_to_list, list_to_lines, next_worker_id, FlamencoConfig, Prefs, SheepItConfig,
-    SshConfig, WorkerConfig, WorkerTypeConfig,
+    self, lines_to_list, list_to_lines, next_worker_id, FlamencoConfig, GlobalSettings, Prefs,
+    SheepItConfig, SshConfig, WorkerConfig, WorkerTypeConfig,
 };
 use ufl_core::sheepit::{self, SheepItError};
 use ufl_core::ssh::SshClient;
@@ -86,6 +86,201 @@ enum FilterTab {
     Flamenco,
 }
 
+/// SheepIt GPU presets from Avalonia WorkerEditWindow (custom values still allowed).
+const GPU_PRESETS: &[&str] = &["OPTIX_0", "CUDA_0", "OPENCL_0"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    SheepIt,
+    Flamenco,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerEditTab {
+    Basic,
+    SheepIt,
+    Flamenco,
+}
+
+/// Draft for Avalonia Global Settings modal.
+#[derive(Debug, Clone)]
+struct SettingsDraft {
+    tab: SettingsTab,
+    sheep_it_username: String,
+    sheep_it_render_key: String,
+    render_key_visible: bool,
+    jar_urls_edit: String,
+    flamenco_worker_path: String,
+    flamenco_worker_exe: String,
+}
+
+impl SettingsDraft {
+    fn from_prefs(prefs: &Prefs) -> Self {
+        Self {
+            tab: SettingsTab::SheepIt,
+            sheep_it_username: prefs.global_settings.sheep_it_username.clone(),
+            sheep_it_render_key: prefs.global_settings.sheep_it_render_key.clone(),
+            render_key_visible: false,
+            jar_urls_edit: list_to_lines(&prefs.global_settings.sheepit_jar_urls),
+            flamenco_worker_path: prefs.global_settings.flamenco_worker_path.clone(),
+            flamenco_worker_exe: prefs.global_settings.flamenco_worker_exe.clone(),
+        }
+    }
+
+    fn into_global_settings(self) -> GlobalSettings {
+        GlobalSettings {
+            sheepit_jar_urls: lines_to_list(&self.jar_urls_edit),
+            sheep_it_username: self.sheep_it_username,
+            sheep_it_render_key: self.sheep_it_render_key,
+            flamenco_worker_path: self.flamenco_worker_path,
+            flamenco_worker_exe: self.flamenco_worker_exe,
+        }
+    }
+}
+
+/// Draft for Avalonia Add/Edit Worker modal.
+#[derive(Debug, Clone)]
+struct WorkerEditDraft {
+    is_new: bool,
+    /// Index into `prefs.workers` when editing; unused for add.
+    edit_index: Option<usize>,
+    tab: WorkerEditTab,
+    id: i32,
+    name: String,
+    enabled: bool,
+    ssh_host: String,
+    ssh_port: u16,
+    ssh_args: String,
+    has_sheepit: bool,
+    sheepit_gpu: String,
+    has_flamenco: bool,
+    network_drives: Vec<String>,
+    network_paths: Vec<String>,
+    drive_input: String,
+    path_input: String,
+    selected_drive: Option<usize>,
+    selected_path: Option<usize>,
+    /// Inline validation message shown in the modal.
+    error: String,
+}
+
+impl WorkerEditDraft {
+    fn for_new(prefs: &Prefs, mode: OperationMode) -> Self {
+        let id = next_worker_id(&prefs.workers);
+        let (has_sheepit, has_flamenco) = match mode {
+            OperationMode::SheepIt => (true, false),
+            OperationMode::Flamenco => (false, true),
+        };
+        Self {
+            is_new: true,
+            edit_index: None,
+            tab: WorkerEditTab::Basic,
+            id,
+            name: format!("worker-{id}"),
+            enabled: true,
+            ssh_host: String::new(),
+            ssh_port: 22,
+            ssh_args: String::new(),
+            has_sheepit,
+            sheepit_gpu: "OPTIX_0".into(),
+            has_flamenco,
+            network_drives: Vec::new(),
+            network_paths: Vec::new(),
+            drive_input: String::new(),
+            path_input: String::new(),
+            selected_drive: None,
+            selected_path: None,
+            error: String::new(),
+        }
+    }
+
+    fn from_worker(idx: usize, worker: &WorkerConfig) -> Self {
+        let has_sheepit = worker.worker_types.sheepit.is_some();
+        let sheepit_gpu = worker
+            .worker_types
+            .sheepit
+            .as_ref()
+            .map(|s| {
+                if s.gpu.trim().is_empty() {
+                    "OPTIX_0".into()
+                } else {
+                    s.gpu.clone()
+                }
+            })
+            .unwrap_or_else(|| "OPTIX_0".into());
+        let (network_drives, network_paths) = worker
+            .worker_types
+            .flamenco
+            .as_ref()
+            .map(|f| (f.network_drives.clone(), f.network_paths.clone()))
+            .unwrap_or_default();
+        Self {
+            is_new: false,
+            edit_index: Some(idx),
+            tab: WorkerEditTab::Basic,
+            id: worker.id,
+            name: worker.name.clone(),
+            enabled: worker.enabled,
+            ssh_host: worker.ssh.host.clone(),
+            ssh_port: worker.ssh.port,
+            ssh_args: worker.ssh.args.clone(),
+            has_sheepit,
+            sheepit_gpu,
+            has_flamenco: worker.worker_types.flamenco.is_some(),
+            network_drives,
+            network_paths,
+            drive_input: String::new(),
+            path_input: String::new(),
+            selected_drive: None,
+            selected_path: None,
+            error: String::new(),
+        }
+    }
+
+    fn to_worker_config(&self) -> WorkerConfig {
+        WorkerConfig {
+            id: self.id,
+            name: self.name.trim().to_string(),
+            enabled: self.enabled,
+            ssh: SshConfig {
+                host: self.ssh_host.clone(),
+                port: self.ssh_port,
+                args: self.ssh_args.clone(),
+            },
+            worker_types: WorkerTypeConfig {
+                sheepit: if self.has_sheepit {
+                    Some(SheepItConfig {
+                        gpu: self.sheepit_gpu.clone(),
+                    })
+                } else {
+                    None
+                },
+                flamenco: if self.has_flamenco {
+                    Some(FlamencoConfig {
+                        network_drives: self.network_drives.clone(),
+                        network_paths: self.network_paths.clone(),
+                    })
+                } else {
+                    None
+                },
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum DialogKind {
+    Settings(SettingsDraft),
+    WorkerEdit(WorkerEditDraft),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogAction {
+    Continue,
+    Cancel,
+    Ok,
+}
+
 struct UflApp {
     prefs: Prefs,
     prefs_path_hint: String,
@@ -110,6 +305,8 @@ struct UflApp {
     job_busy: bool,
     job_tx: Sender<JobEvent>,
     job_rx: Receiver<JobEvent>,
+    /// Avalonia Settings / Add / Edit Worker modal (None when closed).
+    dialog: Option<DialogKind>,
 }
 
 impl UflApp {
@@ -138,9 +335,359 @@ impl UflApp {
             job_busy: false,
             job_tx,
             job_rx,
+            dialog: None,
         };
         app.select_first_visible();
         app
+    }
+
+    fn open_settings(&mut self) {
+        self.apply_editor_to_active();
+        self.dialog = Some(DialogKind::Settings(SettingsDraft::from_prefs(&self.prefs)));
+    }
+
+    fn open_add_worker(&mut self) {
+        self.apply_editor_to_active();
+        self.dialog = Some(DialogKind::WorkerEdit(WorkerEditDraft::for_new(
+            &self.prefs,
+            self.operation_mode,
+        )));
+    }
+
+    fn open_edit_worker(&mut self) {
+        self.apply_editor_to_active();
+        let Some(idx) = self.active else {
+            self.status = "Select a worker to edit.".into();
+            return;
+        };
+        let Some(worker) = self.prefs.workers.get(idx).cloned() else {
+            return;
+        };
+        self.dialog = Some(DialogKind::WorkerEdit(WorkerEditDraft::from_worker(
+            idx, &worker,
+        )));
+    }
+
+    fn open_edit_worker_at(&mut self, idx: usize) {
+        self.apply_editor_to_active();
+        let Some(worker) = self.prefs.workers.get(idx).cloned() else {
+            return;
+        };
+        if !self.selected.contains(&idx) {
+            self.set_single_selection(idx);
+        } else {
+            self.active = Some(idx);
+            self.sync_editor_from_active();
+        }
+        self.dialog = Some(DialogKind::WorkerEdit(WorkerEditDraft::from_worker(
+            idx, &worker,
+        )));
+    }
+
+    fn apply_settings_ok(&mut self, draft: SettingsDraft) {
+        self.prefs.global_settings = draft.into_global_settings();
+        self.jar_urls_edit = list_to_lines(&self.prefs.global_settings.sheepit_jar_urls);
+        match prefs::save(&self.prefs) {
+            Ok(()) => {
+                self.status = format!("Saved settings to {}", self.prefs_path_hint);
+                self.refresh_payload_preview();
+            }
+            Err(e) => self.status = format!("Save settings failed: {e}"),
+        }
+    }
+
+    fn apply_worker_edit_ok(&mut self, draft: WorkerEditDraft) {
+        let worker = draft.to_worker_config();
+        let name = worker.name.clone();
+        let id = worker.id;
+        let idx = if draft.is_new {
+            self.prefs.workers.push(worker);
+            let idx = self.prefs.workers.len() - 1;
+            // Prefer filter that shows the new worker's types.
+            if sheepit::is_sheepit_worker(&self.prefs.workers[idx])
+                && !flamenco::is_flamenco_worker(&self.prefs.workers[idx])
+            {
+                self.filter = FilterTab::SheepIt;
+            } else if flamenco::is_flamenco_worker(&self.prefs.workers[idx])
+                && !sheepit::is_sheepit_worker(&self.prefs.workers[idx])
+            {
+                self.filter = FilterTab::Flamenco;
+            }
+            idx
+        } else if let Some(idx) = draft.edit_index {
+            if idx < self.prefs.workers.len() {
+                self.prefs.workers[idx] = worker;
+                idx
+            } else {
+                return;
+            }
+        } else {
+            return;
+        };
+        // Select without apply_editor_to_active so stale inline buffers do not overwrite the draft.
+        self.selected.clear();
+        self.selected.insert(idx);
+        self.select_anchor = Some(idx);
+        self.active = Some(idx);
+        self.sync_editor_from_active();
+        match prefs::save(&self.prefs) {
+            Ok(()) => {
+                self.status = format!("Saved worker '{name}' (#{id}) to {}", self.prefs_path_hint);
+                self.refresh_payload_preview();
+            }
+            Err(e) => self.status = format!("Save worker failed: {e}"),
+        }
+    }
+
+    fn show_dialogs(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.dialog.as_mut() else {
+            return;
+        };
+        let mut action = DialogAction::Continue;
+        match dialog {
+            DialogKind::Settings(draft) => {
+                let modal = egui::Modal::new(egui::Id::unique("ufl_settings")).show(ctx, |ui| {
+                        ui.set_min_width(420.0);
+                        ui.heading("Global Settings");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut draft.tab, SettingsTab::SheepIt, "SheepIt");
+                            ui.selectable_value(&mut draft.tab, SettingsTab::Flamenco, "Flamenco");
+                        });
+                        ui.separator();
+                        match draft.tab {
+                            SettingsTab::SheepIt => {
+                                ui.label("Username:");
+                                ui.text_edit_singleline(&mut draft.sheep_it_username);
+                                ui.add_space(6.0);
+                                ui.label("Render key:");
+                                ui.horizontal(|ui| {
+                                    let edit =
+                                        egui::TextEdit::singleline(&mut draft.sheep_it_render_key)
+                                            .password(!draft.render_key_visible)
+                                            .desired_width(280.0);
+                                    ui.add(edit);
+                                    let tip = if draft.render_key_visible {
+                                        "Hide render key"
+                                    } else {
+                                        "Show render key"
+                                    };
+                                    let label =
+                                        if draft.render_key_visible { "Hide" } else { "Show" };
+                                    if ui.button(label).on_hover_text(tip).clicked() {
+                                        draft.render_key_visible = !draft.render_key_visible;
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.label("JAR URLs (one per line):");
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut draft.jar_urls_edit)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(4),
+                                );
+                            }
+                            SettingsTab::Flamenco => {
+                                ui.label("Worker path (on remote hosts):");
+                                ui.text_edit_singleline(&mut draft.flamenco_worker_path);
+                                ui.add_space(6.0);
+                                ui.label("Executable name (empty = flamenco-worker.exe):");
+                                ui.text_edit_singleline(&mut draft.flamenco_worker_exe);
+                            }
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Cancel").clicked() {
+                                action = DialogAction::Cancel;
+                            }
+                            if ui.button("OK").clicked() {
+                                action = DialogAction::Ok;
+                            }
+                        });
+                    });
+                if modal.should_close() && action == DialogAction::Continue {
+                    action = DialogAction::Cancel;
+                }
+            }
+            DialogKind::WorkerEdit(draft) => {
+                let title = if draft.is_new {
+                    "Add Worker"
+                } else {
+                    "Edit Worker"
+                };
+                let modal = egui::Modal::new(egui::Id::unique("ufl_worker_edit")).show(ctx, |ui| {
+                    ui.set_min_width(480.0);
+                    ui.set_max_height(520.0);
+                    ui.heading(title);
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut draft.tab, WorkerEditTab::Basic, "Basic Info");
+                        ui.selectable_value(&mut draft.tab, WorkerEditTab::SheepIt, "SheepIt");
+                        ui.selectable_value(&mut draft.tab, WorkerEditTab::Flamenco, "Flamenco");
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("worker_edit_body")
+                        .max_height(400.0)
+                        .show(ui, |ui| match draft.tab {
+                            WorkerEditTab::Basic => {
+                                if !draft.is_new {
+                                    ui.label(format!("Id: {}", draft.id));
+                                }
+                                ui.label("Worker name:");
+                                ui.text_edit_singleline(&mut draft.name);
+                                ui.checkbox(&mut draft.enabled, "Enabled");
+                                ui.add_space(6.0);
+                                ui.label("SSH host:");
+                                ui.text_edit_singleline(&mut draft.ssh_host);
+                                ui.label("SSH port:");
+                                ui.add(egui::DragValue::new(&mut draft.ssh_port).range(1..=65535));
+                                ui.label("SSH args:");
+                                ui.text_edit_singleline(&mut draft.ssh_args);
+                            }
+                            WorkerEditTab::SheepIt => {
+                                ui.checkbox(&mut draft.has_sheepit, "Enable SheepIt Worker");
+                                if draft.has_sheepit {
+                                    ui.label("GPU:");
+                                    ui.horizontal(|ui| {
+                                        egui::ComboBox::from_id_salt("gpu_preset")
+                                            .selected_text(&draft.sheepit_gpu)
+                                            .show_ui(ui, |ui| {
+                                                for preset in GPU_PRESETS {
+                                                    ui.selectable_value(
+                                                        &mut draft.sheepit_gpu,
+                                                        (*preset).to_string(),
+                                                        *preset,
+                                                    );
+                                                }
+                                            });
+                                        ui.text_edit_singleline(&mut draft.sheepit_gpu);
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Username and Render Key are configured in Global Settings.",
+                                        )
+                                        .small()
+                                        .weak(),
+                                    );
+                                }
+                            }
+                            WorkerEditTab::Flamenco => {
+                                ui.checkbox(&mut draft.has_flamenco, "Enable Flamenco Worker");
+                                if draft.has_flamenco {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Worker Path is configured in Global Settings.",
+                                        )
+                                        .small()
+                                        .weak(),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label("Network drives:");
+                                    Self::ui_string_list(
+                                        ui,
+                                        &mut draft.network_drives,
+                                        &mut draft.drive_input,
+                                        &mut draft.selected_drive,
+                                        "drive_list",
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label("Network paths:");
+                                    Self::ui_string_list(
+                                        ui,
+                                        &mut draft.network_paths,
+                                        &mut draft.path_input,
+                                        &mut draft.selected_path,
+                                        "path_list",
+                                    );
+                                }
+                            }
+                        });
+                    if !draft.error.is_empty() {
+                        ui.colored_label(egui::Color32::from_rgb(200, 80, 80), &draft.error);
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            action = DialogAction::Cancel;
+                        }
+                        if ui.button("OK").clicked() {
+                            if draft.name.trim().is_empty() {
+                                draft.error = "Worker name is required.".into();
+                            } else {
+                                draft.error.clear();
+                                action = DialogAction::Ok;
+                            }
+                        }
+                    });
+                });
+                if modal.should_close() && action == DialogAction::Continue {
+                    action = DialogAction::Cancel;
+                }
+            }
+        }
+
+        match action {
+            DialogAction::Continue => {}
+            DialogAction::Cancel => {
+                self.dialog = None;
+            }
+            DialogAction::Ok => match self.dialog.take() {
+                Some(DialogKind::Settings(draft)) => self.apply_settings_ok(draft),
+                Some(DialogKind::WorkerEdit(draft)) => self.apply_worker_edit_ok(draft),
+                None => {}
+            },
+        }
+    }
+
+    /// Editable string list with Add / Remove (Flamenco drives/paths in Edit dialog).
+    fn ui_string_list(
+        ui: &mut egui::Ui,
+        items: &mut Vec<String>,
+        input: &mut String,
+        selected: &mut Option<usize>,
+        id_salt: &str,
+    ) {
+        egui::ScrollArea::vertical()
+            .id_salt(id_salt)
+            .max_height(100.0)
+            .show(ui, |ui| {
+                if items.is_empty() {
+                    ui.label(egui::RichText::new("(empty)").weak());
+                }
+                let mut clicked = None;
+                for (i, item) in items.iter().enumerate() {
+                    if ui
+                        .selectable_label(*selected == Some(i), item)
+                        .clicked()
+                    {
+                        clicked = Some(i);
+                    }
+                }
+                if let Some(i) = clicked {
+                    *selected = Some(i);
+                }
+            });
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(input)
+                    .desired_width(220.0)
+                    .hint_text("Add…"),
+            );
+            if ui.button("Add").clicked() {
+                let value = input.trim().to_string();
+                if !value.is_empty() {
+                    items.push(value);
+                    input.clear();
+                    *selected = Some(items.len().saturating_sub(1));
+                }
+            }
+            if ui.button("Remove").clicked() {
+                if let Some(i) = *selected {
+                    if i < items.len() {
+                        items.remove(i);
+                        *selected = None;
+                    }
+                }
+            }
+        });
     }
 
     fn poll_jobs(&mut self, ctx: &egui::Context) {
@@ -522,30 +1069,6 @@ impl UflApp {
         }
     }
 
-    fn add_worker_for_mode(&mut self) {
-        self.apply_editor_to_active();
-        let id = next_worker_id(&self.prefs.workers);
-        let mode_name = self.operation_mode.display_name();
-        let (sheepit, flamenco) = match self.operation_mode {
-            OperationMode::SheepIt => (Some(SheepItConfig::default()), None),
-            OperationMode::Flamenco => (None, Some(FlamencoConfig::default())),
-        };
-        self.prefs.workers.push(WorkerConfig {
-            id,
-            name: format!("worker-{id}"),
-            enabled: true,
-            ssh: SshConfig::default(),
-            worker_types: WorkerTypeConfig { sheepit, flamenco },
-        });
-        self.filter = match self.operation_mode {
-            OperationMode::SheepIt => FilterTab::SheepIt,
-            OperationMode::Flamenco => FilterTab::Flamenco,
-        };
-        let idx = self.prefs.workers.len() - 1;
-        self.set_single_selection(idx);
-        self.status = format!("Added {mode_name} worker #{id} (not saved yet).");
-    }
-
     fn save_prefs(&mut self) {
         self.apply_editor_to_active();
         match prefs::save(&self.prefs) {
@@ -591,10 +1114,19 @@ impl UflApp {
                 }
             }
         });
-        let add_label = format!("Add {} worker", self.operation_mode.display_name());
-        if ui.button(add_label).clicked() {
-            self.add_worker_for_mode();
-        }
+        ui.horizontal(|ui| {
+            let add_label = format!("Add {} worker", self.operation_mode.display_name());
+            if ui.button(add_label).clicked() {
+                self.open_add_worker();
+            }
+            if ui
+                .add_enabled(self.active.is_some(), egui::Button::new("Edit"))
+                .on_hover_text("Edit selected worker")
+                .clicked()
+            {
+                self.open_edit_worker();
+            }
+        });
         ui.label(
             egui::RichText::new("Ctrl/Cmd+click toggle, Shift+click range, Del remove.")
                 .small()
@@ -606,6 +1138,7 @@ impl UflApp {
         let mut clicked: Option<(usize, egui::Modifiers)> = None;
         let mut secondary: Option<usize> = None;
         let mut context_delete = false;
+        let mut context_edit: Option<usize> = None;
 
         egui::ScrollArea::vertical()
             .id_salt("worker_list")
@@ -632,6 +1165,10 @@ impl UflApp {
                         secondary = Some(idx);
                     }
                     response.context_menu(|ui| {
+                        if ui.button("Edit").clicked() {
+                            context_edit = Some(idx);
+                            ui.close();
+                        }
                         if ui.button("Delete").clicked() {
                             context_delete = true;
                             ui.close();
@@ -652,6 +1189,10 @@ impl UflApp {
 
         if let Some((idx, modifiers)) = clicked {
             self.handle_worker_click(idx, modifiers);
+        }
+
+        if let Some(idx) = context_edit {
+            self.open_edit_worker_at(idx);
         }
 
         if context_delete {
@@ -852,6 +1393,20 @@ impl eframe::App for UflApp {
                 if ui.button("Save prefs").clicked() {
                     self.save_prefs();
                 }
+                if ui
+                    .button("Settings")
+                    .on_hover_text("Global SheepIt / Flamenco settings")
+                    .clicked()
+                {
+                    self.open_settings();
+                }
+                if ui
+                    .add_enabled(self.active.is_some(), egui::Button::new("Edit"))
+                    .on_hover_text("Edit selected worker")
+                    .clicked()
+                {
+                    self.open_edit_worker();
+                }
                 ui.add_enabled_ui(!self.job_busy, |ui| {
                     if ui.button("Start").on_hover_text("Start active worker for current mode").clicked()
                     {
@@ -905,5 +1460,7 @@ impl eframe::App for UflApp {
                 self.ui_payload(ui);
             });
         });
+
+        self.show_dialogs(ui.ctx());
     }
 }
