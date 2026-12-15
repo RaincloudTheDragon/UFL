@@ -1,0 +1,391 @@
+//! OpenSSH CLI helpers (Avalonia `SshService` parity).
+//!
+//! Uses system `ssh` / `scp` with `ServerAliveInterval`; parses per-worker `ssh.args`.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+
+use base64::Engine;
+use crate::prefs::WorkerConfig;
+
+/// Parsed SSH target from `WorkerConfig.ssh.host` + `ssh.args`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshConnectionParts {
+    pub host: String,
+    pub options: Vec<String>,
+    pub port: Option<u16>,
+    pub request_pty: bool,
+}
+
+/// SSH / SCP failures.
+#[derive(Debug)]
+pub enum SshError {
+    Io(std::io::Error),
+    CommandFailed { exit_code: i32, detail: String },
+    EmptyLocalAppData { worker: String },
+}
+
+impl std::fmt::Display for SshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "SSH I/O error: {e}"),
+            Self::CommandFailed { exit_code, detail } => {
+                write!(f, "SSH failed (exit {exit_code}): {detail}")
+            }
+            Self::EmptyLocalAppData { worker } => {
+                write!(f, "Unable to read LocalAppData path on {worker}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SshError {}
+
+impl From<std::io::Error> for SshError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+/// OpenSSH client with a small LocalAppData path cache per worker name.
+#[derive(Debug, Default)]
+pub struct SshClient {
+    base_path_cache: Mutex<HashMap<String, PathBuf>>,
+}
+
+fn ssh_exe() -> &'static str {
+    if cfg!(windows) {
+        "ssh.exe"
+    } else {
+        "ssh"
+    }
+}
+
+fn scp_exe() -> &'static str {
+    if cfg!(windows) {
+        "scp.exe"
+    } else {
+        "scp"
+    }
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Options that take a following argument (Avalonia list).
+fn options_with_args() -> HashSet<&'static str> {
+    HashSet::from([
+        "-i", "-o", "-c", "-D", "-E", "-F", "-I", "-J", "-L", "-l", "-m", "-O", "-Q", "-R", "-S",
+        "-W", "-w",
+    ])
+}
+
+impl SshClient {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parse free-form OpenSSH args; `default_host` is `worker.ssh.host`.
+    pub fn parse_connection_parts(raw_args: &str, default_host: &str) -> SshConnectionParts {
+        let mut parts = SshConnectionParts {
+            host: default_host.to_string(),
+            options: Vec::new(),
+            port: None,
+            request_pty: false,
+        };
+        if raw_args.trim().is_empty() {
+            return parts;
+        }
+
+        let tokens: Vec<&str> = raw_args.split_whitespace().collect();
+        let with_args = options_with_args();
+        let mut target_host: Option<String> = None;
+        let mut i = 0;
+        while i < tokens.len() {
+            let token = tokens[i];
+            if token == "-t" || token == "-tt" {
+                parts.request_pty = true;
+                i += 1;
+                continue;
+            }
+            if token == "-p" && i + 1 < tokens.len() {
+                if let Ok(p) = tokens[i + 1].parse::<u16>() {
+                    parts.port = Some(p);
+                    i += 2;
+                    continue;
+                }
+            }
+            if token.starts_with('-') {
+                parts.options.push(token.to_string());
+                if with_args.contains(token) && i + 1 < tokens.len() {
+                    parts.options.push(tokens[i + 1].to_string());
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if target_host.is_none() {
+                target_host = Some(token.to_string());
+                i += 1;
+                continue;
+            }
+            parts.options.push(token.to_string());
+            i += 1;
+        }
+
+        if let Some(h) = target_host {
+            parts.host = h;
+        }
+        parts
+    }
+
+    /// Build `ssh` argv (without remote command).
+    pub fn build_ssh_args(parts: &SshConnectionParts, interactive: bool) -> Vec<String> {
+        let mut args = vec![
+            "-o".into(),
+            "ServerAliveInterval=60".into(),
+            "-o".into(),
+            "ServerAliveCountMax=30".into(),
+        ];
+        if interactive && parts.request_pty {
+            args.push("-t".into());
+        } else if !interactive {
+            args.push("-T".into());
+        }
+        args.extend(parts.options.clone());
+        if let Some(port) = parts.port {
+            args.push("-p".into());
+            args.push(port.to_string());
+        }
+        args.push(parts.host.clone());
+        args
+    }
+
+    /// Build `scp` option argv (without local/remote paths).
+    pub fn build_scp_args(parts: &SshConnectionParts) -> Vec<String> {
+        let mut args = vec![
+            "-o".into(),
+            "ServerAliveInterval=60".into(),
+            "-o".into(),
+            "ServerAliveCountMax=30".into(),
+        ];
+        args.extend(parts.options.clone());
+        if let Some(port) = parts.port {
+            args.push("-P".into());
+            args.push(port.to_string());
+        }
+        args
+    }
+
+    fn parts_for(worker: &WorkerConfig) -> SshConnectionParts {
+        // Prefer configured port when args omit -p.
+        let mut parts = Self::parse_connection_parts(&worker.ssh.args, &worker.ssh.host);
+        if parts.port.is_none() && worker.ssh.port != 0 {
+            parts.port = Some(worker.ssh.port);
+        }
+        parts
+    }
+
+    /// Run a remote command string (last ssh argv).
+    pub fn execute_remote_command(
+        &self,
+        worker: &WorkerConfig,
+        command: &str,
+        interactive: bool,
+    ) -> Result<String, SshError> {
+        let parts = Self::parts_for(worker);
+        let mut args = Self::build_ssh_args(&parts, interactive);
+        args.push(command.to_string());
+        run_capture(ssh_exe(), &args, None, interactive)
+    }
+
+    /// Pipe a PowerShell script to remote `powershell -Command -` via stdin.
+    pub fn execute_remote_script(
+        &self,
+        worker: &WorkerConfig,
+        script: &str,
+        interactive: bool,
+    ) -> Result<String, SshError> {
+        let parts = Self::parts_for(worker);
+        let mut args = Self::build_ssh_args(&parts, interactive);
+        args.push(
+            "powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -Command -"
+                .into(),
+        );
+        run_capture(ssh_exe(), &args, Some(script), interactive)
+    }
+
+    /// Resolve `%LocalAppData%\UnifiedWorkers` on the remote host (cached by worker name).
+    pub fn worker_base_path(&self, worker: &WorkerConfig) -> Result<PathBuf, SshError> {
+        if let Ok(cache) = self.base_path_cache.lock() {
+            if let Some(p) = cache.get(&worker.name) {
+                return Ok(p.clone());
+            }
+        }
+
+        let script_block =
+            "$ProgressPreference='SilentlyContinue'; [Environment]::GetFolderPath('LocalApplicationData')";
+        let encoded = encode_powershell_unicode_base64(script_block);
+        let remote_cmd = format!(
+            "powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand {encoded}"
+        );
+        let output = self.execute_remote_command(worker, &remote_cmd, false)?;
+        let base = output
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .last()
+            .unwrap_or("")
+            .to_string();
+        if base.is_empty() {
+            return Err(SshError::EmptyLocalAppData {
+                worker: worker.name.clone(),
+            });
+        }
+        let final_path = Path::new(&base).join("UnifiedWorkers");
+        if let Ok(mut cache) = self.base_path_cache.lock() {
+            cache.insert(worker.name.clone(), final_path.clone());
+        }
+        Ok(final_path)
+    }
+
+    /// Copy a local file to `host:remote_path` via scp (optional; deploy uses script write).
+    pub fn copy_file_to_remote(
+        &self,
+        worker: &WorkerConfig,
+        local_path: &Path,
+        remote_path: &str,
+    ) -> Result<(), SshError> {
+        let parts = Self::parts_for(worker);
+        let mut args = Self::build_scp_args(&parts);
+        args.push(local_path.display().to_string());
+        let remote = format!("{}:\"{}\"", parts.host, remote_path.replace('\\', "/"));
+        args.push(remote);
+        run_capture(scp_exe(), &args, None, false)?;
+        Ok(())
+    }
+}
+
+/// UTF-16LE + Base64 for PowerShell `-EncodedCommand` (Avalonia `Encoding.Unicode`).
+pub fn encode_powershell_unicode_base64(script: &str) -> String {
+    let bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn run_capture(
+    exe: &str,
+    args: &[String],
+    stdin_text: Option<&str>,
+    interactive: bool,
+) -> Result<String, SshError> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .current_dir(home_dir())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin_text.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    if !interactive {
+        // Best-effort hide on Windows is handled by CREATE_NO_WINDOW when available.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+
+    let mut child = cmd.spawn()?;
+    if let Some(text) = stdin_text {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+    }
+    let output = child.wait_with_output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() && !interactive {
+        let detail = if stderr.trim().is_empty() {
+            stdout
+        } else if stdout.trim().is_empty() {
+            stderr
+        } else {
+            format!("{stdout}\n\n=== STDERR ===\n{stderr}")
+        };
+        return Err(SshError::CommandFailed {
+            exit_code: output.status.code().unwrap_or(-1),
+            detail,
+        });
+    }
+    let mut result = stdout;
+    if !stderr.trim().is_empty() && !interactive {
+        if result.trim().is_empty() {
+            result = stderr;
+        } else {
+            result = format!("{result}\n\n=== STDERR ===\n{stderr}");
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_host_port_and_identity() {
+        let parts = SshClient::parse_connection_parts("-i ~/.ssh/id_ed25519 -p 2222 box", "fallback");
+        assert_eq!(parts.host, "box");
+        assert_eq!(parts.port, Some(2222));
+        assert_eq!(
+            parts.options,
+            vec!["-i".to_string(), "~/.ssh/id_ed25519".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_jump_and_default_host() {
+        let parts = SshClient::parse_connection_parts("-J jump@gw", "worker.local");
+        assert_eq!(parts.host, "worker.local");
+        assert_eq!(parts.options, vec!["-J".to_string(), "jump@gw".to_string()]);
+    }
+
+    #[test]
+    fn build_ssh_args_noninteractive() {
+        let parts = SshConnectionParts {
+            host: "h".into(),
+            options: vec!["-i".into(), "key".into()],
+            port: Some(22),
+            request_pty: false,
+        };
+        let args = SshClient::build_ssh_args(&parts, false);
+        assert!(args.contains(&"-T".to_string()));
+        assert!(args.windows(2).any(|w| w[0] == "-p" && w[1] == "22"));
+        assert_eq!(args.last().map(String::as_str), Some("h"));
+    }
+
+    #[test]
+    fn unicode_base64_roundtrip_prefix() {
+        let b64 = encode_powershell_unicode_base64("Write-Host 'hi'");
+        assert!(!b64.is_empty());
+        // Decoded must be even-length UTF-16LE
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(&b64)
+            .expect("b64");
+        assert_eq!(raw.len() % 2, 0);
+    }
+}

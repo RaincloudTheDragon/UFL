@@ -1,8 +1,10 @@
-//! UFL core - prefs and worker config model (no UI).
+//! UFL core - prefs, payloads, and OpenSSH worker control (no UI).
 
 pub mod flamenco;
 pub mod prefs;
 pub mod sheepit;
+pub mod ssh;
+pub mod worker;
 
 pub use flamenco::{
     build_payload as build_flamenco_payload, ensure_flamenco, flamenco_workers, is_flamenco_worker,
@@ -16,4 +18,8 @@ pub use prefs::{
 pub use sheepit::{
     build_payload as build_sheepit_payload, ensure_sheepit, is_sheepit_worker, sheepit_workers,
     SheepItError, SheepItResolved,
+};
+pub use ssh::{encode_powershell_unicode_base64, SshClient, SshConnectionParts, SshError};
+pub use worker::{
+    deploy_controller, start_worker, stop_worker, WorkerError, WorkerKind, WorkerStatus,
 };

@@ -1,7 +1,9 @@
 //! Unified Farm Launcher desktop shell (egui/eframe; no webview).
-//! SheepIt / Flamenco operation mode + payload preview; SSH deploy comes later.
+//! SheepIt / Flamenco operation mode, payload preview, OpenSSH Start/Stop.
 
 use std::collections::BTreeSet;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 
 use eframe::egui;
 use ufl_core::flamenco::{self, FlamencoError};
@@ -10,6 +12,8 @@ use ufl_core::prefs::{
     SshConfig, WorkerConfig, WorkerTypeConfig,
 };
 use ufl_core::sheepit::{self, SheepItError};
+use ufl_core::ssh::SshClient;
+use ufl_core::worker::{self, WorkerKind};
 
 fn main() -> eframe::Result<()> {
     eframe::run_native(
@@ -57,6 +61,20 @@ impl OperationMode {
             Self::Flamenco => "🔥 Flamenco",
         }
     }
+
+    fn worker_kind(self) -> WorkerKind {
+        match self {
+            Self::SheepIt => WorkerKind::SheepIt,
+            Self::Flamenco => WorkerKind::Flamenco,
+        }
+    }
+}
+
+/// Background Start/Stop result for the UI thread.
+enum JobEvent {
+    StartOk { name: String, mode: String },
+    StopOk { name: String, mode: String },
+    Failed { action: String, detail: String },
 }
 
 /// List filter tabs (independent of [`OperationMode`]).
@@ -87,6 +105,10 @@ struct UflApp {
     /// SheepIt JAR URL list (global) multiline buffer.
     jar_urls_edit: String,
     payload_preview: String,
+    /// In-flight Start/Stop (blocks overlapping jobs).
+    job_busy: bool,
+    job_tx: Sender<JobEvent>,
+    job_rx: Receiver<JobEvent>,
 }
 
 impl UflApp {
@@ -97,6 +119,7 @@ impl UflApp {
             .unwrap_or_else(|| "(prefs path unavailable)".into());
         let _ = prefs::ensure_logs_dir();
         let jar_urls_edit = list_to_lines(&prefs.global_settings.sheepit_jar_urls);
+        let (job_tx, job_rx) = mpsc::channel();
         let mut app = Self {
             prefs,
             prefs_path_hint,
@@ -111,9 +134,123 @@ impl UflApp {
             gpu_edit: String::new(),
             jar_urls_edit,
             payload_preview: String::new(),
+            job_busy: false,
+            job_tx,
+            job_rx,
         };
         app.select_first_visible();
         app
+    }
+
+    fn poll_jobs(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.job_rx.try_recv() {
+            self.job_busy = false;
+            match ev {
+                JobEvent::StartOk { name, mode } => {
+                    self.status = format!("Worker '{name}' ({mode}) started successfully.");
+                }
+                JobEvent::StopOk { name, mode } => {
+                    self.status = format!("Stop command sent to worker '{name}' ({mode}).");
+                }
+                JobEvent::Failed { action, detail } => {
+                    self.status = format!("Failed to {action} worker: {detail}");
+                }
+            }
+        }
+        if self.job_busy {
+            ctx.request_repaint();
+        }
+    }
+
+    fn start_active_worker(&mut self) {
+        if self.job_busy {
+            self.status = "A Start/Stop job is already running.".into();
+            return;
+        }
+        self.apply_editor_to_active();
+        let Some(idx) = self.active else {
+            self.status = "Select a worker to start.".into();
+            return;
+        };
+        let Some(worker) = self.prefs.workers.get(idx).cloned() else {
+            return;
+        };
+        let kind = self.operation_mode.worker_kind();
+        let mode_name = self.operation_mode.display_name().to_string();
+        if !self.active_supports_mode() {
+            self.status = format!(
+                "Worker '{}' does not have {mode_name} configured.",
+                worker.name
+            );
+            return;
+        }
+        if worker.ssh.host.trim().is_empty() {
+            self.status = "SSH host is empty.".into();
+            return;
+        }
+        let global = self.prefs.global_settings.clone();
+        let tx = self.job_tx.clone();
+        self.job_busy = true;
+        self.status = format!("Starting {} on '{}'...", mode_name, worker.name);
+        thread::spawn(move || {
+            let ssh = SshClient::new();
+            let result = worker::start_worker(&ssh, &worker, &global, kind);
+            let _ = tx.send(match result {
+                Ok(()) => JobEvent::StartOk {
+                    name: worker.name,
+                    mode: mode_name,
+                },
+                Err(e) => JobEvent::Failed {
+                    action: "start".into(),
+                    detail: e.to_string(),
+                },
+            });
+        });
+    }
+
+    fn stop_active_worker(&mut self) {
+        if self.job_busy {
+            self.status = "A Start/Stop job is already running.".into();
+            return;
+        }
+        self.apply_editor_to_active();
+        let Some(idx) = self.active else {
+            self.status = "Select a worker to stop.".into();
+            return;
+        };
+        let Some(worker) = self.prefs.workers.get(idx).cloned() else {
+            return;
+        };
+        let kind = self.operation_mode.worker_kind();
+        let mode_name = self.operation_mode.display_name().to_string();
+        if !self.active_supports_mode() {
+            self.status = format!(
+                "Worker '{}' does not have {mode_name} configured.",
+                worker.name
+            );
+            return;
+        }
+        if worker.ssh.host.trim().is_empty() {
+            self.status = "SSH host is empty.".into();
+            return;
+        }
+        let tx = self.job_tx.clone();
+        self.job_busy = true;
+        self.status = format!("Stopping {} on '{}'...", mode_name, worker.name);
+        thread::spawn(move || {
+            let ssh = SshClient::new();
+            let result = worker::stop_worker(&ssh, &worker, kind);
+            let _ = tx.send(match result {
+                Ok(()) => JobEvent::StopOk {
+                    name: worker.name,
+                    mode: mode_name,
+                },
+                Err(e) => JobEvent::Failed {
+                    action: "stop".into(),
+                    detail: e.to_string(),
+                },
+            });
+        });
     }
 
     fn visible_indices(&self) -> Vec<usize> {
@@ -631,7 +768,7 @@ impl UflApp {
             "{} payload preview",
             self.operation_mode.display_name()
         ));
-        ui.label("Generated locally. Not sent over SSH in this build.");
+        ui.label("Generated locally; Start sends it over SSH under the remote controller.");
         if self.active.is_some() && !self.active_supports_mode() {
             ui.colored_label(
                 egui::Color32::from_rgb(200, 140, 40),
@@ -657,6 +794,8 @@ impl UflApp {
 
 impl eframe::App for UflApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_jobs(ui.ctx());
+
         egui::Panel::top("ufl_top").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Unified Farm Launcher");
@@ -664,6 +803,16 @@ impl eframe::App for UflApp {
                 if ui.button("Save prefs").clicked() {
                     self.save_prefs();
                 }
+                ui.add_enabled_ui(!self.job_busy, |ui| {
+                    if ui.button("Start").on_hover_text("Start active worker for current mode").clicked()
+                    {
+                        self.start_active_worker();
+                    }
+                    if ui.button("Stop").on_hover_text("Stop active worker for current mode").clicked()
+                    {
+                        self.stop_active_worker();
+                    }
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button(self.operation_mode.toolbar_label())
@@ -675,6 +824,9 @@ impl eframe::App for UflApp {
                     ui.label(egui::RichText::new(&self.prefs_path_hint).small());
                 });
             });
+            if self.job_busy {
+                ui.spinner();
+            }
             if !self.status.is_empty() {
                 ui.label(&self.status);
             }
