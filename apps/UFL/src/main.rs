@@ -1,14 +1,15 @@
 //! Unified Farm Launcher desktop shell (egui/eframe; no webview).
-//! Flamenco worker config + payload preview; SSH deploy comes later.
+//! SheepIt / Flamenco operation mode + payload preview; SSH deploy comes later.
 
 use std::collections::BTreeSet;
 
 use eframe::egui;
 use ufl_core::flamenco::{self, FlamencoError};
 use ufl_core::prefs::{
-    self, lines_to_list, list_to_lines, next_worker_id, FlamencoConfig, Prefs, SshConfig,
-    WorkerConfig, WorkerTypeConfig,
+    self, lines_to_list, list_to_lines, next_worker_id, FlamencoConfig, Prefs, SheepItConfig,
+    SshConfig, WorkerConfig, WorkerTypeConfig,
 };
+use ufl_core::sheepit::{self, SheepItError};
 
 fn main() -> eframe::Result<()> {
     eframe::run_native(
@@ -27,15 +28,49 @@ fn native_options() -> eframe::NativeOptions {
     }
 }
 
+/// Which backend Start/Stop/Attach will use (Avalonia `OperationMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperationMode {
+    SheepIt,
+    Flamenco,
+}
+
+impl OperationMode {
+    fn toggle(self) -> Self {
+        match self {
+            Self::SheepIt => Self::Flamenco,
+            Self::Flamenco => Self::SheepIt,
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::SheepIt => "SheepIt",
+            Self::Flamenco => "Flamenco",
+        }
+    }
+
+    /// Avalonia toolbar label: emoji + name.
+    fn toolbar_label(self) -> &'static str {
+        match self {
+            Self::SheepIt => "🐑 SheepIt",
+            Self::Flamenco => "🔥 Flamenco",
+        }
+    }
+}
+
+/// List filter tabs (independent of [`OperationMode`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FilterTab {
     All,
+    SheepIt,
     Flamenco,
 }
 
 struct UflApp {
     prefs: Prefs,
     prefs_path_hint: String,
+    operation_mode: OperationMode,
     filter: FilterTab,
     /// Selected worker indices into `prefs.workers`.
     selected: BTreeSet<usize>,
@@ -44,9 +79,13 @@ struct UflApp {
     /// Primary worker for the detail / payload panel (last clicked).
     active: Option<usize>,
     status: String,
-    /// Multistring editors for the active Flamenco worker (synced on activate).
+    /// Flamenco multiline editors for the active worker.
     drives_edit: String,
     paths_edit: String,
+    /// SheepIt GPU editor for the active worker.
+    gpu_edit: String,
+    /// SheepIt JAR URL list (global) multiline buffer.
+    jar_urls_edit: String,
     payload_preview: String,
 }
 
@@ -57,16 +96,20 @@ impl UflApp {
             .map(|d| d.join("prefs.json").display().to_string())
             .unwrap_or_else(|| "(prefs path unavailable)".into());
         let _ = prefs::ensure_logs_dir();
+        let jar_urls_edit = list_to_lines(&prefs.global_settings.sheepit_jar_urls);
         let mut app = Self {
             prefs,
             prefs_path_hint,
-            filter: FilterTab::Flamenco,
+            operation_mode: OperationMode::SheepIt,
+            filter: FilterTab::All,
             selected: BTreeSet::new(),
             select_anchor: None,
             active: None,
             status: String::new(),
             drives_edit: String::new(),
             paths_edit: String::new(),
+            gpu_edit: String::new(),
+            jar_urls_edit,
             payload_preview: String::new(),
         };
         app.select_first_visible();
@@ -80,6 +123,7 @@ impl UflApp {
             .enumerate()
             .filter(|(_, w)| match self.filter {
                 FilterTab::All => true,
+                FilterTab::SheepIt => sheepit::is_sheepit_worker(w),
                 FilterTab::Flamenco => flamenco::is_flamenco_worker(w),
             })
             .map(|(i, _)| i)
@@ -151,6 +195,7 @@ impl UflApp {
         let Some(idx) = self.active else {
             self.drives_edit.clear();
             self.paths_edit.clear();
+            self.gpu_edit.clear();
             self.payload_preview.clear();
             return;
         };
@@ -166,22 +211,45 @@ impl UflApp {
             self.drives_edit.clear();
             self.paths_edit.clear();
         }
+        if let Some(s) = worker.worker_types.sheepit.as_ref() {
+            self.gpu_edit = s.gpu.clone();
+        } else {
+            self.gpu_edit.clear();
+        }
         self.refresh_payload_preview();
     }
 
     fn apply_editor_to_active(&mut self) {
+        self.prefs.global_settings.sheepit_jar_urls = lines_to_list(&self.jar_urls_edit);
+
         let Some(idx) = self.active else {
             return;
         };
         let Some(worker) = self.prefs.workers.get_mut(idx) else {
             return;
         };
-        if worker.worker_types.flamenco.is_none() {
-            return;
+        if worker.worker_types.flamenco.is_some() {
+            let flamenco = flamenco::ensure_flamenco(worker);
+            flamenco.network_drives = lines_to_list(&self.drives_edit);
+            flamenco.network_paths = lines_to_list(&self.paths_edit);
         }
-        let flamenco = flamenco::ensure_flamenco(worker);
-        flamenco.network_drives = lines_to_list(&self.drives_edit);
-        flamenco.network_paths = lines_to_list(&self.paths_edit);
+        if worker.worker_types.sheepit.is_some() {
+            let sheepit = sheepit::ensure_sheepit(worker);
+            sheepit.gpu = self.gpu_edit.trim().to_string();
+        }
+    }
+
+    fn active_supports_mode(&self) -> bool {
+        let Some(idx) = self.active else {
+            return false;
+        };
+        let Some(worker) = self.prefs.workers.get(idx) else {
+            return false;
+        };
+        match self.operation_mode {
+            OperationMode::SheepIt => sheepit::is_sheepit_worker(worker),
+            OperationMode::Flamenco => flamenco::is_flamenco_worker(worker),
+        }
     }
 
     fn refresh_payload_preview(&mut self) {
@@ -194,20 +262,42 @@ impl UflApp {
             self.payload_preview.clear();
             return;
         };
-        match flamenco::build_payload(worker, &self.prefs.global_settings) {
-            Ok(script) => {
-                self.payload_preview = script;
-            }
-            Err(FlamencoError::NotConfigured) => {
-                self.payload_preview.clear();
-                if self.status.is_empty() {
-                    self.status = "Active worker has no Flamenco block.".into();
+
+        match self.operation_mode {
+            OperationMode::Flamenco => match flamenco::build_payload(worker, &self.prefs.global_settings)
+            {
+                Ok(script) => {
+                    self.payload_preview = script;
                 }
-            }
-            Err(e) => {
-                self.payload_preview.clear();
-                self.status = format!("Payload: {e}");
-            }
+                Err(FlamencoError::NotConfigured) => {
+                    self.payload_preview.clear();
+                    self.status = format!(
+                        "Worker '{}' does not have Flamenco configured.",
+                        worker.name
+                    );
+                }
+                Err(e) => {
+                    self.payload_preview.clear();
+                    self.status = format!("Flamenco payload: {e}");
+                }
+            },
+            OperationMode::SheepIt => match sheepit::build_payload(worker, &self.prefs.global_settings)
+            {
+                Ok(script) => {
+                    self.payload_preview = script;
+                }
+                Err(SheepItError::NotConfigured) => {
+                    self.payload_preview.clear();
+                    self.status = format!(
+                        "Worker '{}' does not have SheepIt configured.",
+                        worker.name
+                    );
+                }
+                Err(e) => {
+                    self.payload_preview.clear();
+                    self.status = format!("SheepIt payload: {e}");
+                }
+            },
         }
     }
 
@@ -230,6 +320,7 @@ impl UflApp {
         self.active = None;
         self.drives_edit.clear();
         self.paths_edit.clear();
+        self.gpu_edit.clear();
         self.payload_preview.clear();
         self.status = format!(
             "Removed {count} worker{}. Save prefs to persist.",
@@ -245,23 +336,28 @@ impl UflApp {
         }
     }
 
-    fn add_flamenco_worker(&mut self) {
+    fn add_worker_for_mode(&mut self) {
         self.apply_editor_to_active();
         let id = next_worker_id(&self.prefs.workers);
+        let mode_name = self.operation_mode.display_name();
+        let (sheepit, flamenco) = match self.operation_mode {
+            OperationMode::SheepIt => (Some(SheepItConfig::default()), None),
+            OperationMode::Flamenco => (None, Some(FlamencoConfig::default())),
+        };
         self.prefs.workers.push(WorkerConfig {
             id,
             name: format!("worker-{id}"),
             enabled: true,
             ssh: SshConfig::default(),
-            worker_types: WorkerTypeConfig {
-                sheepit: None,
-                flamenco: Some(FlamencoConfig::default()),
-            },
+            worker_types: WorkerTypeConfig { sheepit, flamenco },
         });
-        self.filter = FilterTab::Flamenco;
+        self.filter = match self.operation_mode {
+            OperationMode::SheepIt => FilterTab::SheepIt,
+            OperationMode::Flamenco => FilterTab::Flamenco,
+        };
         let idx = self.prefs.workers.len() - 1;
         self.set_single_selection(idx);
-        self.status = format!("Added Flamenco worker #{id} (not saved yet).");
+        self.status = format!("Added {mode_name} worker #{id} (not saved yet).");
     }
 
     fn save_prefs(&mut self) {
@@ -286,24 +382,32 @@ impl UflApp {
         }
     }
 
+    fn toggle_operation_mode(&mut self) {
+        self.apply_editor_to_active();
+        self.operation_mode = self.operation_mode.toggle();
+        self.status = format!("Operation mode: {}", self.operation_mode.display_name());
+        self.refresh_payload_preview();
+    }
+
     fn ui_worker_list(&mut self, ui: &mut egui::Ui) {
         ui.heading("Workers");
         ui.horizontal(|ui| {
-            if ui
-                .selectable_value(&mut self.filter, FilterTab::All, "All")
-                .clicked()
-            {
-                self.select_first_visible();
-            }
-            if ui
-                .selectable_value(&mut self.filter, FilterTab::Flamenco, "Flamenco")
-                .clicked()
-            {
-                self.select_first_visible();
+            for (tab, label) in [
+                (FilterTab::All, "All"),
+                (FilterTab::SheepIt, "SheepIt"),
+                (FilterTab::Flamenco, "Flamenco"),
+            ] {
+                if ui
+                    .selectable_value(&mut self.filter, tab, label)
+                    .clicked()
+                {
+                    self.select_first_visible();
+                }
             }
         });
-        if ui.button("Add Flamenco worker").clicked() {
-            self.add_flamenco_worker();
+        let add_label = format!("Add {} worker", self.operation_mode.display_name());
+        if ui.button(add_label).clicked() {
+            self.add_worker_for_mode();
         }
         ui.label(
             egui::RichText::new("Ctrl/Cmd+click toggle, Shift+click range, Del remove.")
@@ -376,21 +480,53 @@ impl UflApp {
         }
     }
 
-    fn ui_global_flamenco(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Flamenco (global)");
-        ui.label("Worker install directory on remote hosts:");
-        if ui
-            .text_edit_singleline(&mut self.prefs.global_settings.flamenco_worker_path)
-            .changed()
-        {
-            self.refresh_payload_preview();
-        }
-        ui.label("Executable name (empty = flamenco-worker.exe):");
-        if ui
-            .text_edit_singleline(&mut self.prefs.global_settings.flamenco_worker_exe)
-            .changed()
-        {
-            self.refresh_payload_preview();
+    fn ui_global_for_mode(&mut self, ui: &mut egui::Ui) {
+        match self.operation_mode {
+            OperationMode::Flamenco => {
+                ui.heading("Flamenco (global)");
+                ui.label("Worker install directory on remote hosts:");
+                if ui
+                    .text_edit_singleline(&mut self.prefs.global_settings.flamenco_worker_path)
+                    .changed()
+                {
+                    self.refresh_payload_preview();
+                }
+                ui.label("Executable name (empty = flamenco-worker.exe):");
+                if ui
+                    .text_edit_singleline(&mut self.prefs.global_settings.flamenco_worker_exe)
+                    .changed()
+                {
+                    self.refresh_payload_preview();
+                }
+            }
+            OperationMode::SheepIt => {
+                ui.heading("SheepIt (global)");
+                ui.label("Username:");
+                if ui
+                    .text_edit_singleline(&mut self.prefs.global_settings.sheep_it_username)
+                    .changed()
+                {
+                    self.refresh_payload_preview();
+                }
+                ui.label("Render key:");
+                if ui
+                    .text_edit_singleline(&mut self.prefs.global_settings.sheep_it_render_key)
+                    .changed()
+                {
+                    self.refresh_payload_preview();
+                }
+                ui.label("JAR URLs (one per line):");
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.jar_urls_edit)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(3),
+                    )
+                    .changed()
+                {
+                    self.refresh_payload_preview();
+                }
+            }
         }
     }
 
@@ -431,38 +567,57 @@ impl UflApp {
                 ui.label("SSH args");
                 ui.text_edit_singleline(&mut worker.ssh.args);
             });
-
-            let has_flamenco = worker.worker_types.flamenco.is_some();
-            if !has_flamenco {
-                if ui.button("Enable Flamenco on this worker").clicked() {
-                    flamenco::ensure_flamenco(worker);
-                }
-            }
         }
 
-        if self.prefs.workers[idx].worker_types.flamenco.is_some() {
-            ui.add_space(8.0);
-            ui.label("Network drives (one per line, e.g. Z:):");
-            if ui
-                .add(
-                    egui::TextEdit::multiline(&mut self.drives_edit)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(3),
-                )
-                .changed()
-            {
-                self.refresh_payload_preview();
+        ui.add_space(8.0);
+        match self.operation_mode {
+            OperationMode::Flamenco => {
+                let has = self.prefs.workers[idx].worker_types.flamenco.is_some();
+                if !has {
+                    ui.label("This worker has no Flamenco configuration.");
+                    if ui.button("Enable Flamenco on this worker").clicked() {
+                        flamenco::ensure_flamenco(&mut self.prefs.workers[idx]);
+                        self.sync_editor_from_active();
+                    }
+                } else {
+                    ui.label("Network drives (one per line, e.g. Z:):");
+                    if ui
+                        .add(
+                            egui::TextEdit::multiline(&mut self.drives_edit)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(3),
+                        )
+                        .changed()
+                    {
+                        self.refresh_payload_preview();
+                    }
+                    ui.label("Network UNC paths (one per line):");
+                    if ui
+                        .add(
+                            egui::TextEdit::multiline(&mut self.paths_edit)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(3),
+                        )
+                        .changed()
+                    {
+                        self.refresh_payload_preview();
+                    }
+                }
             }
-            ui.label("Network UNC paths (one per line):");
-            if ui
-                .add(
-                    egui::TextEdit::multiline(&mut self.paths_edit)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(3),
-                )
-                .changed()
-            {
-                self.refresh_payload_preview();
+            OperationMode::SheepIt => {
+                let has = self.prefs.workers[idx].worker_types.sheepit.is_some();
+                if !has {
+                    ui.label("This worker has no SheepIt configuration.");
+                    if ui.button("Enable SheepIt on this worker").clicked() {
+                        sheepit::ensure_sheepit(&mut self.prefs.workers[idx]);
+                        self.sync_editor_from_active();
+                    }
+                } else {
+                    ui.label("GPU device id (SheepIt -gpu):");
+                    if ui.text_edit_singleline(&mut self.gpu_edit).changed() {
+                        self.refresh_payload_preview();
+                    }
+                }
             }
         }
 
@@ -472,8 +627,20 @@ impl UflApp {
     }
 
     fn ui_payload(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Flamenco payload preview");
+        ui.heading(format!(
+            "{} payload preview",
+            self.operation_mode.display_name()
+        ));
         ui.label("Generated locally. Not sent over SSH in this build.");
+        if self.active.is_some() && !self.active_supports_mode() {
+            ui.colored_label(
+                egui::Color32::from_rgb(200, 140, 40),
+                format!(
+                    "Active worker is missing {} config.",
+                    self.operation_mode.display_name()
+                ),
+            );
+        }
         egui::ScrollArea::both()
             .id_salt("payload_preview")
             .max_height(260.0)
@@ -498,6 +665,13 @@ impl eframe::App for UflApp {
                     self.save_prefs();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(self.operation_mode.toolbar_label())
+                        .on_hover_text("Toggle SheepIt / Flamenco operation mode")
+                        .clicked()
+                    {
+                        self.toggle_operation_mode();
+                    }
                     ui.label(egui::RichText::new(&self.prefs_path_hint).small());
                 });
             });
@@ -514,7 +688,7 @@ impl eframe::App for UflApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                self.ui_global_flamenco(ui);
+                self.ui_global_for_mode(ui);
                 ui.add_space(12.0);
                 ui.separator();
                 self.ui_worker_detail(ui);
