@@ -1,5 +1,5 @@
 [package]
-name = "UnifiedFarmLauncher"
+name = "UFL"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Unified Farm Launcher desktop shell (egui/eframe)"
 
 [[bin]]
-name = "UnifiedFarmLauncher"
+name = "UFL"
 path = "src/main.rs"
 
 [dependencies]

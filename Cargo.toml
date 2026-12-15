@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "apps/UnifiedFarmLauncher",
+    "apps/UFL",
     "crates/ufl-core",
 ]
-default-members = ["apps/UnifiedFarmLauncher"]
+default-members = ["apps/UFL"]
 
 [workspace.package]
 version = "0.1.0"
