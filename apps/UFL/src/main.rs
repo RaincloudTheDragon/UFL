@@ -99,7 +99,7 @@ enum JobEvent {
     StartOk { name: String, mode: String },
     StopOk { name: String, mode: String },
     AttachOk { name: String, mode: String },
-    DeployBinariesOk { name: String },
+    DeployBinariesOk { name: String, detail: String },
     DeployYamlOk { name: String },
     ReviveOk { name: String },
     Failed { action: String, detail: String },
@@ -857,8 +857,8 @@ impl UflApp {
                 JobEvent::AttachOk { name, mode } => {
                     self.set_status(format!("Attach session started for '{name}' ({mode})."));
                 }
-                JobEvent::DeployBinariesOk { name } => {
-                    self.set_status(format!("Deployed Flamenco binaries to '{name}'."));
+                JobEvent::DeployBinariesOk { name, detail } => {
+                    self.set_status(format!("Deployed Flamenco binaries to '{name}': {detail}"));
                 }
                 JobEvent::DeployYamlOk { name } => {
                     self.set_status(format!("Deployed flamenco-worker.yaml to '{name}'."));
@@ -1048,8 +1048,9 @@ impl UflApp {
             let ssh = SshClient::new();
             let result = flamenco_deploy::deploy_flamenco_binaries(&ssh, &worker, &global);
             let _ = tx.send(match result {
-                Ok(()) => JobEvent::DeployBinariesOk {
+                Ok(detail) => JobEvent::DeployBinariesOk {
                     name: worker.name,
+                    detail,
                 },
                 Err(e) => JobEvent::Failed {
                     action: "deploy binaries for".into(),

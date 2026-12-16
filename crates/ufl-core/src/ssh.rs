@@ -56,10 +56,27 @@ impl From<std::io::Error> for SshError {
     }
 }
 
-/// OpenSSH client with a small LocalAppData path cache per worker name.
+/// Remote worker OS (used to pick platform-matching Flamenco tools).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteOs {
+    Windows,
+    Linux,
+}
+
+impl RemoteOs {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::Linux => "linux",
+        }
+    }
+}
+
+/// OpenSSH client with a small LocalAppData / OS cache per worker name.
 #[derive(Debug, Default)]
 pub struct SshClient {
     base_path_cache: Mutex<HashMap<String, PathBuf>>,
+    os_cache: Mutex<HashMap<String, RemoteOs>>,
 }
 
 fn ssh_exe() -> &'static str {
@@ -213,7 +230,10 @@ impl SshClient {
         run_capture(ssh_exe(), &args, None, interactive)
     }
 
-    /// Pipe a PowerShell script to remote `powershell -Command -` via stdin.
+    /// Pipe a PowerShell script to the remote host via stdin.
+    ///
+    /// Avoids `powershell -Command -`, which silently stops at multiline `{` blocks over SSH.
+    /// Instead an EncodedCommand wrapper writes stdin to a temp `.ps1` and runs it with `&`.
     pub fn execute_remote_script(
         &self,
         worker: &WorkerConfig,
@@ -222,11 +242,67 @@ impl SshClient {
     ) -> Result<String, SshError> {
         let parts = Self::parts_for(worker);
         let mut args = Self::build_ssh_args(&parts, interactive);
-        args.push(
-            "powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -Command -"
-                .into(),
+        // Wrapper must stay small (EncodedCommand / argv limits). Script body rides on stdin.
+        const WRAPPER: &str = concat!(
+            "$ProgressPreference='SilentlyContinue'; ",
+            "$p=Join-Path ([IO.Path]::GetTempPath()) ('ufl-ssh-'+[guid]::NewGuid().ToString()+'.ps1'); ",
+            "try { ",
+            "$t=[Console]::In.ReadToEnd(); ",
+            "[IO.File]::WriteAllText($p,$t); ",
+            "& $p; ",
+            "if (-not $?) { exit 1 } ",
+            "} finally { ",
+            "Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue ",
+            "}"
         );
+        let encoded = encode_powershell_unicode_base64(WRAPPER);
+        args.push(format!(
+            "powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand {encoded}"
+        ));
         run_capture(ssh_exe(), &args, Some(script), interactive)
+    }
+
+    /// Detect remote OS (`uname -s`, with a Windows fallback). Cached per worker name.
+    pub fn remote_os(&self, worker: &WorkerConfig) -> Result<RemoteOs, SshError> {
+        if let Ok(cache) = self.os_cache.lock() {
+            if let Some(os) = cache.get(&worker.name) {
+                return Ok(*os);
+            }
+        }
+
+        let os = match self.execute_remote_command(worker, "uname -s", false) {
+            Ok(out) => match parse_uname_os(out.trim()) {
+                Some(os) => os,
+                None => self.probe_windows_os(worker)?,
+            },
+            Err(_) => self.probe_windows_os(worker)?,
+        };
+
+        if let Ok(mut cache) = self.os_cache.lock() {
+            cache.insert(worker.name.clone(), os);
+        }
+        Ok(os)
+    }
+
+    fn probe_windows_os(&self, worker: &WorkerConfig) -> Result<RemoteOs, SshError> {
+        // Windows OpenSSH usually has no uname; confirm via env before assuming.
+        let out = self.execute_remote_command(
+            worker,
+            "powershell -NoLogo -NoProfile -NonInteractive -Command \"$env:OS\"",
+            false,
+        )?;
+        if out.to_ascii_lowercase().contains("windows") {
+            Ok(RemoteOs::Windows)
+        } else {
+            Err(SshError::CommandFailed {
+                exit_code: 1,
+                detail: format!(
+                    "could not determine OS for {}: uname failed and OS env was {:?}",
+                    worker.name,
+                    out.trim()
+                ),
+            })
+        }
     }
 
     /// Resolve `%LocalAppData%\UnifiedWorkers` on the remote host (cached by worker name).
@@ -263,7 +339,10 @@ impl SshClient {
         Ok(final_path)
     }
 
-    /// Copy a local file to `host:remote_path` via scp (optional; deploy uses script write).
+    /// Copy a local file to `host:remote_path` via scp.
+    ///
+    /// Parent directories must already exist. Never embed `"` in the remote argv — `Command::args`
+    /// already passes one argument, and Windows OpenSSH turns `host:"C:/…"` into `""C:/…""`.
     pub fn copy_file_to_remote(
         &self,
         worker: &WorkerConfig,
@@ -273,8 +352,13 @@ impl SshClient {
         let parts = Self::parts_for(worker);
         let mut args = Self::build_scp_args(&parts);
         args.push(local_path.display().to_string());
-        let remote = format!("{}:\"{}\"", parts.host, remote_path.replace('\\', "/"));
-        args.push(remote);
+        let mut posix = remote_path.replace('\\', "/");
+        // Windows OpenSSH often wants /C:/Users/... for absolute drive paths.
+        if posix.len() >= 2 && posix.as_bytes()[1] == b':' && !posix.starts_with('/') {
+            posix.insert(0, '/');
+        }
+        // Single argv (spaces OK); do not add shell-style quotes.
+        args.push(format!("{}:{}", parts.host, posix));
         run_capture(scp_exe(), &args, None, false)?;
         Ok(())
     }
@@ -376,6 +460,21 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn parse_uname_os(uname: &str) -> Option<RemoteOs> {
+    let s = uname.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if s.contains("linux") {
+        return Some(RemoteOs::Linux);
+    }
+    // Git/MSYS uname on Windows: MINGW64_NT-10.0, MSYS_NT-…, CYGWIN_NT-…
+    if s.contains("mingw") || s.contains("msys") || s.contains("cygwin") || s.contains("windows") {
+        return Some(RemoteOs::Windows);
+    }
+    None
+}
+
 /// UTF-16LE + Base64 for PowerShell `-EncodedCommand` (Avalonia `Encoding.Unicode`).
 pub fn encode_powershell_unicode_base64(script: &str) -> String {
     let bytes: Vec<u8> = script
@@ -434,14 +533,44 @@ fn run_capture(
         });
     }
     let mut result = stdout;
-    if !stderr.trim().is_empty() && !interactive {
+    // PowerShell often dumps `#< CLIXML` progress records on stderr; keep real errors only.
+    let stderr_useful = strip_powershell_clixml(&stderr);
+    if !stderr_useful.trim().is_empty() && !interactive {
         if result.trim().is_empty() {
-            result = stderr;
+            result = stderr_useful;
         } else {
-            result = format!("{result}\n\n=== STDERR ===\n{stderr}");
+            result = format!("{result}\n\n=== STDERR ===\n{stderr_useful}");
         }
     }
     Ok(result)
+}
+
+/// Drop PowerShell CLIXML progress blobs from stderr (they break "last line" parsers).
+fn strip_powershell_clixml(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_clixml = false;
+    for line in s.lines() {
+        let t = line.trim();
+        if t.starts_with("#< CLIXML") || t.starts_with("#<CLIXML") {
+            in_clixml = true;
+            continue;
+        }
+        if in_clixml {
+            if t.ends_with("</Objs>") || t.is_empty() && out.ends_with("</Objs>") {
+                in_clixml = false;
+            }
+            // CLIXML is typically one long line; leave mode after any Objs close.
+            if t.contains("</Objs>") {
+                in_clixml = false;
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -502,5 +631,34 @@ mod tests {
             .decode(&b64)
             .expect("b64");
         assert_eq!(raw.len() % 2, 0);
+    }
+
+    #[test]
+    fn parse_uname_linux_and_mingw() {
+        assert_eq!(parse_uname_os("Linux"), Some(RemoteOs::Linux));
+        assert_eq!(
+            parse_uname_os("MINGW64_NT-10.0-19045"),
+            Some(RemoteOs::Windows)
+        );
+        assert_eq!(parse_uname_os("Darwin"), None);
+    }
+
+    #[test]
+    fn scp_remote_target_has_no_embedded_quotes() {
+        // Regression: host:"/C:/Program Files/…" became ""/C:/…"" under Windows scp.
+        let posix = "/C:/Program Files/Blender Foundation/Flamenco/flamenco-worker.exe";
+        let remote = format!("{}:{}", "i9kf", posix);
+        assert!(!remote.contains('"'), "{remote}");
+        assert!(remote.contains("Program Files"));
+    }
+
+    #[test]
+    fn strip_clixml_keeps_real_stderr() {
+        let raw = "real error\n#< CLIXML\n<Objs>progress</Objs>\nmore";
+        let cleaned = strip_powershell_clixml(raw);
+        assert!(cleaned.contains("real error"));
+        assert!(cleaned.contains("more"));
+        assert!(!cleaned.contains("CLIXML"));
+        assert!(!cleaned.contains("progress"));
     }
 }

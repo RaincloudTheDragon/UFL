@@ -10,8 +10,8 @@ pub mod worker;
 
 pub use flamenco::{
     build_payload as build_flamenco_payload, ensure_flamenco, flamenco_workers, is_flamenco_worker,
-    render_worker_yaml, render_worker_yaml_from_prefs, FlamencoError, FlamencoResolved,
-    DEFAULT_FLAMENCO_REMOTE_DIR, DEFAULT_WORKER_EXE, TASK_TYPE_PRESETS,
+    localappdata_relative, render_worker_yaml, render_worker_yaml_from_prefs, FlamencoError,
+    FlamencoResolved, DEFAULT_FLAMENCO_REMOTE_DIR, DEFAULT_WORKER_EXE, TASK_TYPE_PRESETS,
 };
 pub use flamenco_deploy::{
     deploy_flamenco_binaries, deploy_flamenco_yaml, revive_flamenco_worker,
@@ -26,7 +26,9 @@ pub use sheepit::{
     build_payload as build_sheepit_payload, ensure_sheepit, is_sheepit_worker, sheepit_workers,
     SheepItError, SheepItResolved,
 };
-pub use ssh::{encode_powershell_unicode_base64, SshClient, SshConnectionParts, SshError};
+pub use ssh::{
+    encode_powershell_unicode_base64, RemoteOs, SshClient, SshConnectionParts, SshError,
+};
 pub use worker::{
     attach_worker, deploy_attach_helper, deploy_controller, start_worker, stop_worker, WorkerError,
     WorkerKind, WorkerStatus,

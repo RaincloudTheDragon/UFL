@@ -10,7 +10,23 @@ use crate::prefs::{FlamencoConfig, GlobalSettings, WorkerConfig};
 pub const DEFAULT_WORKER_EXE: &str = "flamenco-worker.exe";
 
 /// Default remote install/cwd when neither worker nor global path is set.
-pub const DEFAULT_FLAMENCO_REMOTE_DIR: &str = r"C:\Program Files\Blender Foundation\Flamenco";
+///
+/// Expanded on the worker to `%LocalAppData%\UFL\Flamenco` (no UAC; same product root as prefs).
+pub const DEFAULT_FLAMENCO_REMOTE_DIR: &str = r"%LOCALAPPDATA%\UFL\Flamenco";
+
+/// If `path` is under `%LOCALAPPDATA%\…`, return the relative tail (e.g. `UFL\Flamenco`).
+pub fn localappdata_relative(path: &str) -> Option<&str> {
+    let p = path.trim();
+    for prefix in ["%LOCALAPPDATA%\\", "%LOCALAPPDATA%/", "%LocalAppData%\\", "%LocalAppData%/"] {
+        if let Some(rest) = p.strip_prefix(prefix) {
+            let rest = rest.trim_start_matches(['\\', '/']);
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
 
 /// Common capability task types (stock Flamenco + GigaMux); custom values still allowed in UI.
 pub const TASK_TYPE_PRESETS: &[&str] = &[
@@ -105,7 +121,7 @@ impl FlamencoResolved {
     }
 }
 
-/// Remote cwd: per-worker `install_dir`, else global path, else Program Files default.
+/// Remote cwd: per-worker `install_dir`, else global path, else LocalAppData\UFL\Flamenco.
 pub fn resolve_remote_dir(flamenco: &FlamencoConfig, global: &GlobalSettings) -> String {
     let override_dir = flamenco.install_dir.trim();
     if !override_dir.is_empty() {
@@ -183,11 +199,20 @@ pub fn build_payload(
     Ok(render_payload(&resolved))
 }
 
+/// PowerShell expression that evaluates to the remote install directory.
+fn ps_worker_path_expr(path: &str) -> String {
+    if let Some(rel) = localappdata_relative(path) {
+        let rel_lit = ps_single_quoted(rel);
+        format!("(Join-Path $env:LOCALAPPDATA {rel_lit})")
+    } else {
+        ps_single_quoted(path)
+    }
+}
+
 fn render_payload(resolved: &FlamencoResolved) -> String {
     let drives = ps_string_array(&resolved.network_drives);
     let paths = ps_string_array(&resolved.network_paths);
-    let worker_path = ps_single_quoted(&resolved.worker_path);
-    // Strip surrounding quotes for the Test-Path / Start-Process relative name.
+    let worker_path_expr = ps_worker_path_expr(&resolved.worker_path);
     let exe = resolved.worker_exe.replace('\'', "''");
     let exe_literal = ps_single_quoted(&resolved.worker_exe);
 
@@ -215,16 +240,18 @@ try {{
     Write-Host "Establishing network connections..." -ForegroundColor Cyan
 
     Write-Host "Starting Flamenco worker..." -ForegroundColor Cyan
-    Set-Location {worker_path}
-    if (Test-Path {exe_literal}) {{
+    $workerPath = {worker_path_expr}
+    New-Item -ItemType Directory -Path $workerPath -Force | Out-Null
+    Set-Location $workerPath
+    if (Test-Path -LiteralPath (Join-Path $workerPath {exe_literal})) {{
         Write-Host "Running {exe}..." -ForegroundColor Green
-        $workerProcess = Start-Process -FilePath (Join-Path (Get-Location) {exe_literal}) -NoNewWindow -PassThru -Wait
+        $workerProcess = Start-Process -FilePath (Join-Path $workerPath {exe_literal}) -NoNewWindow -PassThru -Wait
         $exitCode = $workerProcess.ExitCode
         Write-Host "Flamenco worker process has terminated with exit code: $exitCode" -ForegroundColor Yellow
         exit $exitCode
     }} else {{
-        Write-Host "Error: {exe} not found in $($PWD.Path)" -ForegroundColor Red
-        [Console]::Error.WriteLine("Error: {exe} not found in $($PWD.Path)")
+        Write-Host "Error: {exe} not found in $workerPath" -ForegroundColor Red
+        [Console]::Error.WriteLine("Error: {exe} not found in $workerPath")
         exit 1
     }}
 }}
@@ -349,11 +376,18 @@ mod tests {
     }
 
     #[test]
-    fn empty_global_path_falls_back_to_program_files() {
+    fn empty_global_path_falls_back_to_localappdata_ufl() {
         let mut global = sample_global();
         global.flamenco_worker_path.clear();
         let resolved = FlamencoResolved::from_prefs(&sample_worker(), &global).expect("ok");
         assert_eq!(resolved.worker_path, DEFAULT_FLAMENCO_REMOTE_DIR);
+        assert_eq!(
+            localappdata_relative(&resolved.worker_path),
+            Some(r"UFL\Flamenco")
+        );
+        let script = build_payload(&sample_worker(), &global).expect("payload");
+        assert!(script.contains("$env:LOCALAPPDATA"));
+        assert!(script.contains("UFL\\Flamenco") || script.contains("UFL''\\''Flamenco") || script.contains("UFL"));
     }
 
     #[test]
