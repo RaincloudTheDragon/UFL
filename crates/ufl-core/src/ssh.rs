@@ -247,7 +247,7 @@ impl SshClient {
         let parts = Self::parts_for(worker);
         let mut args = Self::build_ssh_args(&parts, interactive);
         // Wrapper must stay small (EncodedCommand / argv limits). Script body rides on stdin.
-        // UTF-8 *without* BOM — a BOM makes `& $p` treat ﻿# as a command name and fail.
+        // UTF-8 *without* BOM; a BOM makes `& $p` treat ﻿# as a command name and fail.
         const WRAPPER: &str = concat!(
             "$ProgressPreference='SilentlyContinue'; ",
             "$p=Join-Path ([IO.Path]::GetTempPath()) ('ufl-ssh-'+[guid]::NewGuid().ToString()+'.ps1'); ",

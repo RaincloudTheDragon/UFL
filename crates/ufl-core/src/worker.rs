@@ -428,7 +428,7 @@ pub fn stop_worker(
             ("WORKER_NAME", &worker.name),
         ],
     );
-    // Prefer stdin/temp-file runner — stop script is no longer a tiny EncodedCommand one-liner.
+    // Prefer stdin/temp-file runner; stop script is no longer a tiny EncodedCommand one-liner.
     ssh.execute_remote_script(worker, &script, false)?;
     Ok(())
 }
@@ -446,6 +446,7 @@ mod tests {
 
     #[test]
     fn ensure_breaks_away_from_ssh_job() {
+        assert!(START_ENSURE_PS1.contains("schtasks"));
         assert!(START_ENSURE_PS1.contains("Win32_Process"));
         assert!(START_ENSURE_PS1.contains("Invoke-CimMethod"));
     }

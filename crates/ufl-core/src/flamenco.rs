@@ -223,8 +223,8 @@ $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
-# Controller no longer captures stdout — append next to state\\payload.ps1 → logs\\worker.log.
-$uflLog = Join-Path (Split-Path -Parent $PSScriptRoot) 'logs\\worker.log'
+# Controller no longer captures stdout; append beside state/payload.ps1 → logs/worker.log.
+$uflLog = Join-Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'logs') 'worker.log'
 function Write-UflLog([string]$Message) {{
     $line = '[FLAMENCO {{0}}] {{1}}' -f (Get-Date).ToUniversalTime().ToString('u'), $Message
     try {{ [IO.File]::AppendAllText($uflLog, $line + [Environment]::NewLine) }} catch {{}}
@@ -235,9 +235,15 @@ Write-UflLog 'Payload script starting...'
 try {{
     $drives = {drives}
     $networkPaths = {paths}
-    Write-UflLog 'Clearing network mappings (best-effort)...'
-    foreach ($path in $networkPaths) {{ cmd /c "net use `"$path`" /delete /y" | Out-Null }}
-    foreach ($drive in $drives) {{ cmd /c "net use $drive /delete /y" | Out-Null }}
+    # Only clear mappings when UNC paths are configured to remap. Clearing alone (empty paths) tears down the interactive session's letter drive maps that Flamenco jobs need.
+    if ($networkPaths.Count -gt 0) {{
+        Write-UflLog 'Clearing network mappings before remap (best-effort)...'
+        foreach ($path in $networkPaths) {{ cmd /c "net use `"$path`" /delete /y" | Out-Null }}
+        foreach ($drive in $drives) {{ cmd /c "net use $drive /delete /y" | Out-Null }}
+        Write-UflLog 'Share credential remap is not implemented yet; relying on existing session maps.'
+    }} else {{
+        Write-UflLog 'Leaving existing network drive maps intact (no networkPaths configured).'
+    }}
 
     $workerPath = {worker_path_expr}
     New-Item -ItemType Directory -Path $workerPath -Force | Out-Null

@@ -11,7 +11,8 @@ param(
 
 [string]$DataRoot = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'UnifiedWorkers'),
 
-    [int]$MaxRestarts = 5,
+    # 0 = restart forever (legacy Flamenco launcher Ctrl+C / crash loop).
+    [int]$MaxRestarts = 0,
 
     [int]$RestartDelaySeconds = 10
 )
@@ -220,8 +221,11 @@ try {
 
     $restartCount = 0
     $controllerPid = $PID
+    $quitRequested = $false
+    # MaxRestarts -le 0 means forever (legacy infinite error/restart loop).
+    $infiniteRestarts = ($MaxRestarts -le 0)
 
-    while ($restartCount -le $MaxRestarts) {
+    while ($infiniteRestarts -or ($restartCount -le $MaxRestarts)) {
         try {
             # Initialize worker process
             $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -233,8 +237,7 @@ try {
                 $psi.FileName = (Get-Command powershell -ErrorAction Stop).Source
             }
 
-            # Redirect stdin only (for quit). Capturing stdout/stderr via async handlers under pwsh
-            # was aborting the controller process right after Begin*ReadLine.
+            # Redirect stdin only (for quit). Capturing stdout/stderr via async handlers under pwsh was aborting the controller process right after Begin*ReadLine.
             $psi.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$payloadPath`""
             $psi.UseShellExecute = $false
             $psi.RedirectStandardInput = $true
@@ -257,7 +260,7 @@ try {
                 try { $exitCode = $workerProcess.ExitCode } catch {}
                 Write-ControllerLog "Worker process exited immediately after start with code $exitCode"
                 Write-Metadata -Status 'stopped' -WorkerPid $null -ControllerPid $controllerPid -Restarts $restartCount -LastExitCode $exitCode
-                if ($exitCode -eq 0) { break }
+                if ($exitCode -eq 0 -or $quitRequested) { break }
             }
             else {
                 Write-ControllerLog "Worker process is running, entering monitoring loop"
@@ -269,7 +272,8 @@ try {
                         Write-ControllerLog "Received command '$trimmed'"
                         if ($trimmed -ieq 'quit') {
                             # Payload is blocked on Start-Process -Wait and ignores stdin; kill the tree.
-                            Write-ControllerLog "Quit command issued. Killing worker process tree."
+                            $quitRequested = $true
+                            Write-ControllerLog "Quit command issued. Killing worker process tree (no restart)."
                             $killPid = $workerProcess.Id
                             try {
                                 cmd /c "taskkill /PID $killPid /T /F" | Out-Null
@@ -295,7 +299,7 @@ try {
 
             # Wait for process to fully exit before reading exit code
             $workerProcess.WaitForExit(1000)
-            
+
             $exitCode = -1
             try {
                 $exitCode = $workerProcess.ExitCode
@@ -303,29 +307,32 @@ try {
             catch {
                 Write-ControllerLog "Unable to read worker exit code: $($_.Exception.Message)"
             }
-            
+
             Write-ControllerLog "Worker exited with code $exitCode"
             Write-Metadata -Status 'stopped' -WorkerPid $null -ControllerPid $controllerPid -Restarts $restartCount -LastExitCode $exitCode
 
-            if ($exitCode -eq 0) {
+            if ($quitRequested -or $exitCode -eq 0) {
                 break
             }
         }
         catch {
             Write-ControllerLog "Controller error: $($_.Exception.Message)"
+            if ($quitRequested) { break }
         }
 
         $restartCount++
-        if ($restartCount -gt $MaxRestarts) {
+        if (-not $infiniteRestarts -and $restartCount -gt $MaxRestarts) {
             Write-ControllerLog "Maximum restart attempts reached. Controller stopping."
             break
         }
 
-        Write-ControllerLog "Restarting worker in $RestartDelaySeconds seconds (attempt $restartCount of $MaxRestarts)."
+        $attemptLabel = if ($infiniteRestarts) { "$restartCount (infinite)" } else { "$restartCount of $MaxRestarts" }
+        Write-ControllerLog "Restarting worker in $RestartDelaySeconds seconds (attempt $attemptLabel)."
         Start-Sleep -Seconds $RestartDelaySeconds
+        if ($quitRequested) { break }
     }
 
-    Write-Metadata -Status 'inactive' -WorkerPid $null -ControllerPid $controllerPid -Restarts $restartCount
+    Write-Metadata -Status 'inactive' -WorkerPid $null -ControllerPid $null -Restarts $restartCount
     Write-ControllerLog "Controller exiting."
 }
 catch {

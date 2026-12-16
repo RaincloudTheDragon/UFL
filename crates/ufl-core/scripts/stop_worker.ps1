@@ -1,4 +1,4 @@
-# Stop Flamenco/SheepIt worker: quit file + kill process tree (payload ignores stdin while -Wait).
+# Stop Flamenco/SheepIt worker: quit file, end scheduled task, kill leftovers.
 $ProgressPreference = 'SilentlyContinue'
 $WorkerType = '@@WORKER_TYPE@@'
 $WorkerName = '@@WORKER_NAME@@'
@@ -13,14 +13,18 @@ New-Item -ItemType Directory -Path $stateRoot -Force | Out-Null
 function Stop-Tree([int]$procId) {
     if ($procId -le 0) { return }
     try {
-        $proc = Get-Process -Id $procId -ErrorAction Stop
-        # Kill children first, then the process (payload hosts flamenco-worker).
-        Get-CimInstance Win32_Process -Filter "ParentProcessId=$procId" -ErrorAction SilentlyContinue |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
-        Write-Output "Killed PID $procId ($($proc.ProcessName))"
+        cmd /c "taskkill /PID $procId /T /F" | Out-Null
+        Write-Output "Killed PID $procId"
     } catch {}
 }
+
+# Give the controller a moment to honor quit without restarting.
+Start-Sleep -Milliseconds 800
+
+# schtasks /IT start leaves UFL-<type>-<name> registered; /End stops that process tree.
+$tn = "UFL-$WorkerType-$WorkerName"
+cmd /c "schtasks /End /TN `"$tn`"" | Out-Null
+cmd /c "schtasks /Delete /TN `"$tn`" /F" | Out-Null
 
 if (Test-Path -LiteralPath $metaPath) {
     try {
@@ -30,7 +34,6 @@ if (Test-Path -LiteralPath $metaPath) {
     } catch {}
 }
 
-# Belt-and-suspenders for Flamenco exe left orphaned after payload exit.
 Get-Process -Name 'flamenco-worker' -ErrorAction SilentlyContinue | ForEach-Object {
     Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
     Write-Output "Killed orphan flamenco-worker PID $($_.Id)"
