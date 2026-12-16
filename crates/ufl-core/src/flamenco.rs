@@ -174,7 +174,8 @@ fn non_empty_lines(items: &[String]) -> Vec<String> {
 
 /// Escape a value for embedding inside a PowerShell single-quoted string.
 fn ps_single_quoted(value: &str) -> String {
-    let escaped = value.replace('\'', "''").replace('\\', "\\\\");
+    // PowerShell single-quoted strings only escape ''; backslashes are literal.
+    let escaped = value.replace('\'', "''");
     format!("'{escaped}'")
 }
 
@@ -220,48 +221,44 @@ fn render_payload(resolved: &FlamencoResolved) -> String {
         r#"
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
 
-# Write startup message to stderr so a future controller can capture it
-[Console]::Error.WriteLine('[FLAMENCO] Payload script starting...')
+# Controller no longer captures stdout — append next to state\\payload.ps1 → logs\\worker.log.
+$uflLog = Join-Path (Split-Path -Parent $PSScriptRoot) 'logs\\worker.log'
+function Write-UflLog([string]$Message) {{
+    $line = '[FLAMENCO {{0}}] {{1}}' -f (Get-Date).ToUniversalTime().ToString('u'), $Message
+    try {{ [IO.File]::AppendAllText($uflLog, $line + [Environment]::NewLine) }} catch {{}}
+    Write-Host $line
+}}
 
+Write-UflLog 'Payload script starting...'
 try {{
-    Write-Host "Setting up network connections..." -ForegroundColor Cyan
-
     $drives = {drives}
     $networkPaths = {paths}
+    Write-UflLog 'Clearing network mappings (best-effort)...'
+    foreach ($path in $networkPaths) {{ cmd /c "net use `"$path`" /delete /y" | Out-Null }}
+    foreach ($drive in $drives) {{ cmd /c "net use $drive /delete /y" | Out-Null }}
 
-    # Disconnect existing mappings for the configured drives/UNC paths
-    Write-Host "Disconnecting existing network connections..." -ForegroundColor Yellow
-    foreach ($path in $networkPaths) {{ net use $path /delete /y 2>$null }}
-    foreach ($drive in $drives) {{ net use $drive /delete /y 2>$null }}
-    Write-Host "All network connections cleared." -ForegroundColor Green
-
-    # Remount with credentials is prefs-driven later; clear-only matches Avalonia UFL for now
-    Write-Host "Establishing network connections..." -ForegroundColor Cyan
-
-    Write-Host "Starting Flamenco worker..." -ForegroundColor Cyan
     $workerPath = {worker_path_expr}
     New-Item -ItemType Directory -Path $workerPath -Force | Out-Null
     Set-Location $workerPath
-    if (Test-Path -LiteralPath (Join-Path $workerPath {exe_literal})) {{
-        Write-Host "Running {exe}..." -ForegroundColor Green
-        $workerProcess = Start-Process -FilePath (Join-Path $workerPath {exe_literal}) -NoNewWindow -PassThru -Wait
-        $exitCode = $workerProcess.ExitCode
-        Write-Host "Flamenco worker process has terminated with exit code: $exitCode" -ForegroundColor Yellow
-        exit $exitCode
-    }} else {{
-        Write-Host "Error: {exe} not found in $workerPath" -ForegroundColor Red
-        [Console]::Error.WriteLine("Error: {exe} not found in $workerPath")
+    $exePath = Join-Path $workerPath {exe_literal}
+    if (-not (Test-Path -LiteralPath $exePath)) {{
+        Write-UflLog ("Error: {exe} not found in $workerPath")
         exit 1
     }}
+    Write-UflLog ("Starting {exe} in $workerPath")
+    # flamenco-worker (Go) exits immediately with code 0 if it has no stdio; redirect to files.
+    $outLog = Join-Path $workerPath 'flamenco-worker.stdout.log'
+    $errLog = Join-Path $workerPath 'flamenco-worker.stderr.log'
+    $workerProcess = Start-Process -FilePath $exePath -WorkingDirectory $workerPath -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -Wait
+    $exitCode = $workerProcess.ExitCode
+    Write-UflLog ("Flamenco worker exited with code $exitCode")
+    exit $exitCode
 }}
 catch {{
-    $errorMsg = ('Error: {{0}}' -f $_.Exception.Message)
-    $stackMsg = ('Stack trace: {{0}}' -f $_.ScriptStackTrace)
-    Write-Host $errorMsg -ForegroundColor Red
-    Write-Host $stackMsg -ForegroundColor DarkRed
-    [Console]::Error.WriteLine($errorMsg)
-    [Console]::Error.WriteLine($stackMsg)
+    Write-UflLog ('Error: {{0}}' -f $_.Exception.Message)
+    Write-UflLog ('Stack: {{0}}' -f $_.ScriptStackTrace)
     exit 1
 }}
 "#
@@ -370,8 +367,9 @@ mod tests {
         assert!(script.contains("$drives = @('Z:')"));
         assert!(script.contains("flamenco-worker.exe"));
         assert!(script.contains("Set-Location"));
-        assert!(script.contains("C:\\\\Flamenco") || script.contains(r"C:\\Flamenco"));
-        assert!(script.contains("[FLAMENCO] Payload script starting"));
+        assert!(script.contains(r"C:\Flamenco") || script.contains("C:\\Flamenco"));
+        assert!(script.contains("Payload script starting"));
+        assert!(script.contains("Write-UflLog"));
         assert!(!script.contains("192.168."));
     }
 
@@ -387,7 +385,13 @@ mod tests {
         );
         let script = build_payload(&sample_worker(), &global).expect("payload");
         assert!(script.contains("$env:LOCALAPPDATA"));
-        assert!(script.contains("UFL\\Flamenco") || script.contains("UFL''\\''Flamenco") || script.contains("UFL"));
+        assert!(
+            script.contains("UFL\\Flamenco")
+                || script.contains(r"UFL\Flamenco")
+                || script.contains("UFL")
+        );
+        // Single-quoted PS path must not double every backslash (would become UFL\\Flamenco).
+        assert!(!script.contains(r"'UFL\\Flamenco'"));
     }
 
     #[test]

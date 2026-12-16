@@ -174,9 +174,11 @@ impl SshClient {
     pub fn build_ssh_args(parts: &SshConnectionParts, interactive: bool) -> Vec<String> {
         let mut args = vec![
             "-o".into(),
-            "ServerAliveInterval=60".into(),
+            "ConnectTimeout=15".into(),
             "-o".into(),
-            "ServerAliveCountMax=30".into(),
+            "ServerAliveInterval=15".into(),
+            "-o".into(),
+            "ServerAliveCountMax=3".into(),
         ];
         if interactive && parts.request_pty {
             args.push("-t".into());
@@ -196,9 +198,11 @@ impl SshClient {
     pub fn build_scp_args(parts: &SshConnectionParts) -> Vec<String> {
         let mut args = vec![
             "-o".into(),
-            "ServerAliveInterval=60".into(),
+            "ConnectTimeout=15".into(),
             "-o".into(),
-            "ServerAliveCountMax=30".into(),
+            "ServerAliveInterval=15".into(),
+            "-o".into(),
+            "ServerAliveCountMax=3".into(),
         ];
         args.extend(parts.options.clone());
         if let Some(port) = parts.port {
@@ -243,12 +247,13 @@ impl SshClient {
         let parts = Self::parts_for(worker);
         let mut args = Self::build_ssh_args(&parts, interactive);
         // Wrapper must stay small (EncodedCommand / argv limits). Script body rides on stdin.
+        // UTF-8 *without* BOM — a BOM makes `& $p` treat ﻿# as a command name and fail.
         const WRAPPER: &str = concat!(
             "$ProgressPreference='SilentlyContinue'; ",
             "$p=Join-Path ([IO.Path]::GetTempPath()) ('ufl-ssh-'+[guid]::NewGuid().ToString()+'.ps1'); ",
             "try { ",
             "$t=[Console]::In.ReadToEnd(); ",
-            "[IO.File]::WriteAllText($p,$t); ",
+            "[IO.File]::WriteAllText($p,$t,[Text.UTF8Encoding]::new($false)); ",
             "& $p; ",
             "if (-not $?) { exit 1 } ",
             "} finally { ",

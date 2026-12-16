@@ -1,7 +1,9 @@
 //! Remote worker start/stop via OpenSSH + scripts under `scripts/` (Avalonia parity).
 
+use std::fs;
+use std::path::PathBuf;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use serde::Deserialize;
@@ -10,18 +12,16 @@ use crate::flamenco;
 use crate::prefs::{GlobalSettings, WorkerConfig};
 use crate::ps_templates;
 use crate::sheepit;
-use crate::ssh::{encode_powershell_unicode_base64, SshClient, SshError};
+use crate::ssh::{SshClient, SshError};
 
 /// Long-running remote controller (deployed to UnifiedWorkers/controller.ps1).
 const CONTROLLER_PS1: &str = include_str!("../scripts/remote_worker_controller.ps1");
-const DEPLOY_CONTROLLER_PS1: &str = include_str!("../scripts/deploy_controller.ps1");
 const GET_WORKER_STATUS_PS1: &str = include_str!("../scripts/get_worker_status.ps1");
 const GATHER_DIAGNOSTICS_PS1: &str = include_str!("../scripts/gather_diagnostics.ps1");
 const START_ENSURE_PS1: &str = include_str!("../scripts/start_ensure.ps1");
 const STOP_WORKER_PS1: &str = include_str!("../scripts/stop_worker.ps1");
 /// Log-tail helper deployed as UnifiedWorkers/attach-helper.ps1.
 const ATTACH_HELPER_PS1: &str = include_str!("../scripts/remote_worker_attach.ps1");
-const DEPLOY_ATTACH_HELPER_PS1: &str = include_str!("../scripts/deploy_attach_helper.ps1");
 
 /// Worker backend type string used on the remote (`sheepit` / `flamenco`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,20 +137,81 @@ fn build_mode_payload(
     }
 }
 
+fn staging_temp_file(prefix: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("ufl-{prefix}-{nanos}.ps1"))
+}
+
+/// SCP a small helper script into remote UnifiedWorkers (avoids giant Base64-in-script deploys).
+fn scp_helper_script(
+    ssh: &SshClient,
+    worker: &WorkerConfig,
+    contents: &str,
+    remote_name: &str,
+) -> Result<(), WorkerError> {
+    let remote_base = ssh.worker_base_path(worker)?;
+    let remote_dir = remote_base.to_string_lossy().replace('/', "\\");
+    let ensure = format!(
+        "$ProgressPreference='SilentlyContinue'; New-Item -ItemType Directory -Path '{dir}' -Force | Out-Null; Write-Output 'ok'",
+        dir = remote_dir.replace('\'', "''")
+    );
+    ssh.execute_remote_script(worker, &ensure, false)?;
+
+    let local = staging_temp_file(remote_name);
+    fs::write(&local, contents)
+        .map_err(|e| WorkerError::Payload(format!("stage {remote_name}: {e}")))?;
+    let remote_path = format!(
+        "{}\\{}",
+        remote_dir.trim_end_matches(['\\', '/']),
+        remote_name
+    );
+    let result = ssh.copy_file_to_remote(worker, &local, &remote_path);
+    let _ = fs::remove_file(&local);
+    result?;
+    Ok(())
+}
+
 /// Deploy embedded controller.ps1 to remote `%LocalAppData%\UnifiedWorkers`.
 pub fn deploy_controller(ssh: &SshClient, worker: &WorkerConfig) -> Result<(), WorkerError> {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(CONTROLLER_PS1.as_bytes());
-    let script = ps_templates::fill(DEPLOY_CONTROLLER_PS1, &[("CONTROLLER_BASE64", &b64)]);
-    ssh.execute_remote_script(worker, &script, false)?;
-    Ok(())
+    scp_helper_script(ssh, worker, CONTROLLER_PS1, "controller.ps1")
+}
+
+/// SCP controller only when absent or byte-length differs (keeps Start closer to one-shot legacy SSH).
+fn deploy_controller_if_needed(ssh: &SshClient, worker: &WorkerConfig) -> Result<(), WorkerError> {
+    let remote_base = ssh.worker_base_path(worker)?;
+    let remote_path = format!(
+        "{}\\controller.ps1",
+        remote_base
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches(['\\', '/'])
+    );
+    let expected = CONTROLLER_PS1.len();
+    let check = format!(
+        "$p='{path}'; if (Test-Path -LiteralPath $p) {{ (Get-Item -LiteralPath $p).Length }} else {{ 'MISSING' }}",
+        path = remote_path.replace('\'', "''")
+    );
+    let out = ssh.execute_remote_script(worker, &check, false).unwrap_or_default();
+    let line = out
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|l| !l.is_empty())
+        .unwrap_or("MISSING");
+    if line.parse::<usize>().ok() == Some(expected) {
+        eprintln!("[UFL] start: controller up-to-date ({expected} bytes)");
+        return Ok(());
+    }
+    eprintln!("[UFL] start: deploying controller ({line} -> {expected} bytes)");
+    deploy_controller(ssh, worker)
 }
 
 /// Deploy embedded attach-helper.ps1 to remote `%LocalAppData%\UnifiedWorkers`.
 pub fn deploy_attach_helper(ssh: &SshClient, worker: &WorkerConfig) -> Result<(), WorkerError> {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(ATTACH_HELPER_PS1.as_bytes());
-    let script = ps_templates::fill(DEPLOY_ATTACH_HELPER_PS1, &[("ATTACH_HELPER_BASE64", &b64)]);
-    ssh.execute_remote_script(worker, &script, false)?;
-    Ok(())
+    scp_helper_script(ssh, worker, ATTACH_HELPER_PS1, "attach-helper.ps1")
 }
 
 /// Deploy attach helper and open an interactive SSH log session (Avalonia `AttachToWorkerAsync`).
@@ -243,53 +304,84 @@ pub fn start_worker(
     kind: WorkerKind,
 ) -> Result<(), WorkerError> {
     ensure_worker_ready(worker, kind)?;
-    deploy_controller(ssh, worker)?;
+    // Redeploy controller only when missing/size differs (legacy start is one SSH; avoid extra SCP).
+    eprintln!("[UFL] start: ensuring controller on '{}'", worker.name);
+    deploy_controller_if_needed(ssh, worker)?;
 
     let payload_script = build_mode_payload(worker, global, kind)?;
-    // Avalonia: UTF-16LE bytes then Base64 for payload.b64
+    // Avalonia: UTF-16LE bytes then Base64 for payload.b64.
     let payload_utf16: Vec<u8> = payload_script
         .encode_utf16()
         .flat_map(|u| u.to_le_bytes())
         .collect();
     let payload_base64 = base64::engine::general_purpose::STANDARD.encode(payload_utf16);
 
-    let json_params = serde_json::json!({
-        "WorkerName": worker.name,
-        "WorkerType": kind.as_str(),
-        "PayloadBase64": payload_base64,
-    });
-    let json_params_b64 = encode_powershell_unicode_base64(&json_params.to_string());
-    let ensure_script = ps_templates::fill(
+    let remote_base = ssh.worker_base_path(worker)?;
+    let state_dir = remote_base
+        .join(kind.as_str())
+        .join(&worker.name)
+        .join("state");
+    let payload_b64_path = state_dir.join("payload.b64");
+    let payload_b64_str = payload_b64_path.to_string_lossy().replace('/', "\\");
+
+    // One SSH: write payload.b64 + ensure/start controller (legacy is a single remote invocation).
+    eprintln!("[UFL] start: payload + ensure on '{}'", worker.name);
+    let ensure_body = ps_templates::fill(
         START_ENSURE_PS1,
-        &[("JSON_PARAMS_B64", &json_params_b64)],
+        &[
+            ("WORKER_NAME", &worker.name),
+            ("WORKER_TYPE", kind.as_str()),
+            ("PAYLOAD_B64_PATH", &payload_b64_str),
+        ],
+    );
+    let combined = format!(
+        "$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; \
+         $dir = Split-Path -Parent '{path}'; \
+         New-Item -ItemType Directory -Path $dir -Force | Out-Null; \
+         [IO.File]::WriteAllText('{path}', '{b64}', [Text.Encoding]::UTF8); \
+         Write-Output 'payload.b64 ready'; \
+         {ensure}",
+        path = payload_b64_str.replace('\'', "''"),
+        b64 = payload_base64.replace('\'', "''"),
+        ensure = ensure_body,
     );
 
-    let ensure_output = match ssh.execute_remote_script(worker, &ensure_script, false) {
-        Ok(o) => o,
+    let ensure_output = match ssh.execute_remote_script(worker, &combined, false) {
+        Ok(o) => {
+            eprintln!(
+                "[UFL] start: ensure done: {}",
+                o.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .last()
+                    .unwrap_or("(ok)")
+            );
+            o
+        }
         Err(e) => format!("EnsureScript execution error: {e}"),
     };
 
-    thread::sleep(Duration::from_secs(3));
+    eprintln!("[UFL] start: waiting for running status on '{}'", worker.name);
+    thread::sleep(Duration::from_millis(500));
 
     let mut status: Option<WorkerStatus> = None;
-    for i in 0..3 {
+    for i in 0..5 {
         status = get_worker_status(ssh, worker, kind)?;
-        if let Some(ref s) = status {
-            let st = s.status.as_deref().unwrap_or("");
-            if st == "running" || st == "launching" {
-                break;
-            }
+        let label = status
+            .as_ref()
+            .and_then(|s| s.status.as_deref())
+            .unwrap_or("?");
+        let pid = status.as_ref().and_then(|s| s.worker_pid).unwrap_or(0);
+        eprintln!("[UFL] start: poll {}/5 status={label} pid={pid}", i + 1);
+        if status_is_running(status.as_ref()) {
+            break;
         }
-        if i < 2 {
-            thread::sleep(Duration::from_secs(1));
+        if i < 4 {
+            thread::sleep(Duration::from_millis(400));
         }
     }
 
-    let ok = status
-        .as_ref()
-        .and_then(|s| s.status.as_deref())
-        .map(|s| s == "running" || s == "launching")
-        .unwrap_or(false);
+    let ok = status_is_running(status.as_ref());
 
     if !ok {
         let diagnostics = gather_diagnostics(ssh, worker, kind);
@@ -315,6 +407,13 @@ pub fn start_worker(
     Ok(())
 }
 
+/// True when status script reports running (may be payload host and/or flamenco-worker.exe).
+fn status_is_running(status: Option<&WorkerStatus>) -> bool {
+    status
+        .map(|s| s.status.as_deref() == Some("running"))
+        .unwrap_or(false)
+}
+
 /// Stop remote worker by writing `quit` to `commands.txt` (Avalonia `StopWorkerAsync`).
 pub fn stop_worker(
     ssh: &SshClient,
@@ -329,12 +428,8 @@ pub fn stop_worker(
             ("WORKER_NAME", &worker.name),
         ],
     );
-    // Match Avalonia: EncodedCommand for the stop one-liner path.
-    let encoded = encode_powershell_unicode_base64(&script);
-    let remote = format!(
-        "powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand {encoded}"
-    );
-    ssh.execute_remote_command(worker, &remote, false)?;
+    // Prefer stdin/temp-file runner — stop script is no longer a tiny EncodedCommand one-liner.
+    ssh.execute_remote_script(worker, &script, false)?;
     Ok(())
 }
 
@@ -350,13 +445,21 @@ mod tests {
     }
 
     #[test]
+    fn ensure_breaks_away_from_ssh_job() {
+        assert!(START_ENSURE_PS1.contains("Win32_Process"));
+        assert!(START_ENSURE_PS1.contains("Invoke-CimMethod"));
+    }
+
+    #[test]
     fn helper_scripts_have_placeholders() {
-        assert!(DEPLOY_CONTROLLER_PS1.contains("@@CONTROLLER_BASE64@@"));
+        assert!(CONTROLLER_PS1.contains("param("));
         assert!(GET_WORKER_STATUS_PS1.contains("@@WORKER_TYPE@@"));
         assert!(GATHER_DIAGNOSTICS_PS1.contains("@@WORKER_NAME@@"));
-        assert!(START_ENSURE_PS1.contains("@@JSON_PARAMS_B64@@"));
+        assert!(START_ENSURE_PS1.contains("@@WORKER_NAME@@"));
+        assert!(START_ENSURE_PS1.contains("@@WORKER_TYPE@@"));
+        assert!(START_ENSURE_PS1.contains("@@PAYLOAD_B64_PATH@@"));
         assert!(STOP_WORKER_PS1.contains("@@WORKER_NAME@@"));
-        assert!(DEPLOY_ATTACH_HELPER_PS1.contains("@@ATTACH_HELPER_BASE64@@"));
+        assert!(ATTACH_HELPER_PS1.contains("param("));
     }
 
     #[test]

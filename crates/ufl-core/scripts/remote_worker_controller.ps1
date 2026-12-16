@@ -74,54 +74,6 @@ catch {
     exit 1
 }
 
-# Create C# event handler class that doesn't require PowerShell runspace
-if (-not ("UnifiedWorkers.ProcessLogHandler" -as [type])) {
-    $csharpCode = @'
-using System;
-using System.Diagnostics;
-using System.IO;
-
-namespace UnifiedWorkers
-{
-    public sealed class ProcessLogHandler
-    {
-        private readonly TextWriter _writer;
-        private readonly string _prefix;
-        private readonly object _lock = new object();
-
-        public ProcessLogHandler(TextWriter writer, string prefix)
-        {
-            _writer = writer ?? throw new ArgumentNullException("writer");
-            _prefix = prefix ?? throw new ArgumentNullException("prefix");
-        }
-
-        public void OnDataReceived(object sender, DataReceivedEventArgs e)
-        {
-            if (e == null || string.IsNullOrEmpty(e.Data))
-            {
-                return;
-            }
-
-            lock (_lock)
-            {
-                try
-                {
-                    var timestamp = DateTime.UtcNow.ToString("u");
-                    _writer.WriteLine(string.Format("[{0} {1}] {2}", _prefix, timestamp, e.Data));
-                    _writer.Flush();
-                }
-                catch
-                {
-                    // Ignore write errors to prevent cascading failures
-                }
-            }
-        }
-    }
-}
-'@
-    Add-Type -TypeDefinition $csharpCode -ErrorAction Stop
-}
-
 function Write-LogLine {
     param(
         [string]$Prefix,
@@ -281,11 +233,13 @@ try {
                 $psi.FileName = (Get-Command powershell -ErrorAction Stop).Source
             }
 
+            # Redirect stdin only (for quit). Capturing stdout/stderr via async handlers under pwsh
+            # was aborting the controller process right after Begin*ReadLine.
             $psi.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$payloadPath`""
             $psi.UseShellExecute = $false
             $psi.RedirectStandardInput = $true
-            $psi.RedirectStandardOutput = $true
-            $psi.RedirectStandardError = $true
+            $psi.RedirectStandardOutput = $false
+            $psi.RedirectStandardError = $false
             $psi.CreateNoWindow = $true
 
             $workerProcess = New-Object System.Diagnostics.Process
@@ -298,76 +252,45 @@ try {
             Write-ControllerLog "Worker process started with PID $($workerProcess.Id)"
             Write-Metadata -Status 'running' -WorkerPid $workerProcess.Id -ControllerPid $controllerPid -Restarts $restartCount
 
-            # Check if process exited immediately
             if ($workerProcess.HasExited) {
                 $exitCode = -1
-                try {
-                    $exitCode = $workerProcess.ExitCode
-                }
-                catch {
-                    Write-ControllerLog "Unable to read immediate exit code: $($_.Exception.Message)"
-                }
+                try { $exitCode = $workerProcess.ExitCode } catch {}
                 Write-ControllerLog "Worker process exited immediately after start with code $exitCode"
                 Write-Metadata -Status 'stopped' -WorkerPid $null -ControllerPid $controllerPid -Restarts $restartCount -LastExitCode $exitCode
                 if ($exitCode -eq 0) { break }
-                # Continue to restart logic below
             }
             else {
-                $stdoutHandler = [UnifiedWorkers.ProcessLogHandler]::new($logWriter, 'OUT')
-                $stderrHandler = [UnifiedWorkers.ProcessLogHandler]::new($logWriter, 'ERR')
-                
-                $outputHandler = [System.Diagnostics.DataReceivedEventHandler]$stdoutHandler.OnDataReceived
-                $errorHandler = [System.Diagnostics.DataReceivedEventHandler]$stderrHandler.OnDataReceived
-
-                $workerProcess.add_OutputDataReceived($outputHandler)
-                $workerProcess.add_ErrorDataReceived($errorHandler)
-                $workerProcess.BeginOutputReadLine()
-                $workerProcess.BeginErrorReadLine()
-                Write-ControllerLog "Output handlers set up successfully"
-
-                # Give process a moment to start, then check again
-                Start-Sleep -Milliseconds 200
-                if ($workerProcess.HasExited) {
-                    $exitCode = -1
-                    try {
-                        $exitCode = $workerProcess.ExitCode
+                Write-ControllerLog "Worker process is running, entering monitoring loop"
+                while (-not $workerProcess.HasExited) {
+                    $commands = Get-PendingCommands
+                    foreach ($command in $commands) {
+                        $trimmed = $command.Trim()
+                        if (-not $trimmed) { continue }
+                        Write-ControllerLog "Received command '$trimmed'"
+                        if ($trimmed -ieq 'quit') {
+                            # Payload is blocked on Start-Process -Wait and ignores stdin; kill the tree.
+                            Write-ControllerLog "Quit command issued. Killing worker process tree."
+                            $killPid = $workerProcess.Id
+                            try {
+                                cmd /c "taskkill /PID $killPid /T /F" | Out-Null
+                            } catch {
+                                Write-ControllerLog "taskkill failed: $($_.Exception.Message)"
+                            }
+                            Get-Process -Name 'flamenco-worker' -ErrorAction SilentlyContinue |
+                                Stop-Process -Force -ErrorAction SilentlyContinue
+                            continue
+                        }
+                        try {
+                            $workerProcess.StandardInput.WriteLine($trimmed)
+                            $workerProcess.StandardInput.Flush()
+                        }
+                        catch {
+                            Write-ControllerLog "Failed to forward command '$trimmed': $($_.Exception.Message)"
+                        }
                     }
-                    catch {
-                        Write-ControllerLog "Unable to read exit code after delay: $($_.Exception.Message)"
-                    }
-                    Write-ControllerLog "Worker process exited after 200ms delay with code $exitCode"
-                    Write-Metadata -Status 'stopped' -WorkerPid $null -ControllerPid $controllerPid -Restarts $restartCount -LastExitCode $exitCode
-                    if ($exitCode -eq 0) { break }
-                    # Continue to restart logic below
+                    Start-Sleep -Milliseconds 500
                 }
-                else {
-                    Write-ControllerLog "Worker process is running, entering monitoring loop"
-                    
-                    while (-not $workerProcess.HasExited) {
-                $commands = Get-PendingCommands
-                foreach ($command in $commands) {
-                    $trimmed = $command.Trim()
-                    if (-not $trimmed) { continue }
-
-                    Write-ControllerLog "Received command '$trimmed'"
-                    try {
-                        $workerProcess.StandardInput.WriteLine($trimmed)
-                        $workerProcess.StandardInput.Flush()
-                    }
-                    catch {
-                        Write-ControllerLog "Failed to forward command '$trimmed': $($_.Exception.Message)"
-                    }
-
-                    if ($trimmed -ieq 'quit') {
-                        Write-ControllerLog "Quit command issued. Waiting for worker to exit."
-                    }
-                }
-
-                        Start-Sleep -Milliseconds 500
-                    }
-                    # End of monitoring loop - process has exited
-                    Write-ControllerLog "Worker process exited, exiting monitoring loop"
-                }
+                Write-ControllerLog "Worker process exited, exiting monitoring loop"
             }
 
             # Wait for process to fully exit before reading exit code
