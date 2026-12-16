@@ -83,14 +83,6 @@ enum JobEvent {
     Failed { action: String, detail: String },
 }
 
-/// List filter tabs (independent of [`OperationMode`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FilterTab {
-    All,
-    SheepIt,
-    Flamenco,
-}
-
 /// SheepIt GPU presets from Avalonia WorkerEditWindow (custom values still allowed).
 const GPU_PRESETS: &[&str] = &["OPTIX_0", "CUDA_0", "OPENCL_0"];
 
@@ -193,12 +185,9 @@ struct WorkerEditDraft {
 }
 
 impl WorkerEditDraft {
-    fn for_new(prefs: &Prefs, mode: OperationMode) -> Self {
+    /// New worker in the shared pool; both backends enabled (mode only affects Start/setup).
+    fn for_new(prefs: &Prefs) -> Self {
         let id = next_worker_id(&prefs.workers);
-        let (has_sheepit, has_flamenco) = match mode {
-            OperationMode::SheepIt => (true, false),
-            OperationMode::Flamenco => (false, true),
-        };
         Self {
             is_new: true,
             edit_index: None,
@@ -209,16 +198,12 @@ impl WorkerEditDraft {
             ssh_host: String::new(),
             ssh_port: 22,
             ssh_args: String::new(),
-            has_sheepit,
+            has_sheepit: true,
             sheepit_gpu: "OPTIX_0".into(),
-            has_flamenco,
+            has_flamenco: true,
             flamenco_install_dir: String::new(),
             flamenco_manager_url: String::new(),
-            task_types: if has_flamenco {
-                prefs.global_settings.flamenco_task_types.clone()
-            } else {
-                Vec::new()
-            },
+            task_types: prefs.global_settings.flamenco_task_types.clone(),
             task_type_input: String::new(),
             network_drives: Vec::new(),
             network_paths: Vec::new(),
@@ -344,7 +329,6 @@ struct UflApp {
     prefs: Prefs,
     prefs_path_hint: String,
     operation_mode: OperationMode,
-    filter: FilterTab,
     /// Selected worker indices into `prefs.workers`.
     selected: BTreeSet<usize>,
     /// Anchor index for Shift+click ranges (visible-list semantics).
@@ -382,7 +366,6 @@ impl UflApp {
             prefs,
             prefs_path_hint,
             operation_mode,
-            filter: FilterTab::All,
             selected: BTreeSet::new(),
             select_anchor: None,
             active: None,
@@ -408,10 +391,7 @@ impl UflApp {
 
     fn open_add_worker(&mut self) {
         self.apply_editor_to_active();
-        self.dialog = Some(DialogKind::WorkerEdit(WorkerEditDraft::for_new(
-            &self.prefs,
-            self.operation_mode,
-        )));
+        self.dialog = Some(DialogKind::WorkerEdit(WorkerEditDraft::for_new(&self.prefs)));
     }
 
     fn open_edit_worker(&mut self) {
@@ -462,18 +442,7 @@ impl UflApp {
         let id = worker.id;
         let idx = if draft.is_new {
             self.prefs.workers.push(worker);
-            let idx = self.prefs.workers.len() - 1;
-            // Prefer filter that shows the new worker's types.
-            if sheepit::is_sheepit_worker(&self.prefs.workers[idx])
-                && !flamenco::is_flamenco_worker(&self.prefs.workers[idx])
-            {
-                self.filter = FilterTab::SheepIt;
-            } else if flamenco::is_flamenco_worker(&self.prefs.workers[idx])
-                && !sheepit::is_sheepit_worker(&self.prefs.workers[idx])
-            {
-                self.filter = FilterTab::Flamenco;
-            }
-            idx
+            self.prefs.workers.len() - 1
         } else if let Some(idx) = draft.edit_index {
             if idx < self.prefs.workers.len() {
                 self.prefs.workers[idx] = worker;
@@ -1092,18 +1061,9 @@ impl UflApp {
         });
     }
 
+    /// Shared worker pool indices (no SheepIt/Flamenco list filter).
     fn visible_indices(&self) -> Vec<usize> {
-        self.prefs
-            .workers
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| match self.filter {
-                FilterTab::All => true,
-                FilterTab::SheepIt => sheepit::is_sheepit_worker(w),
-                FilterTab::Flamenco => flamenco::is_flamenco_worker(w),
-            })
-            .map(|(i, _)| i)
-            .collect()
+        (0..self.prefs.workers.len()).collect()
     }
 
     fn select_first_visible(&mut self) {
@@ -1302,8 +1262,7 @@ impl UflApp {
             "Removed {count} worker{}. Save prefs to persist.",
             if count == 1 { "" } else { "s" }
         );
-        // Keep a sensible selection if anything remains in the filter.
-        if !self.visible_indices().is_empty() {
+        if !self.prefs.workers.is_empty() {
             self.select_first_visible();
             self.status = format!(
                 "Removed {count} worker{}. Save prefs to persist.",
@@ -1359,22 +1318,7 @@ impl UflApp {
     fn ui_worker_list(&mut self, ui: &mut egui::Ui) {
         ui.heading("Workers");
         ui.horizontal(|ui| {
-            for (tab, label) in [
-                (FilterTab::All, "All"),
-                (FilterTab::SheepIt, "SheepIt"),
-                (FilterTab::Flamenco, "Flamenco"),
-            ] {
-                if ui
-                    .selectable_value(&mut self.filter, tab, label)
-                    .clicked()
-                {
-                    self.select_first_visible();
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            let add_label = format!("Add {} worker", self.operation_mode.display_name());
-            if ui.button(add_label).clicked() {
+            if ui.button("Add worker").clicked() {
                 self.open_add_worker();
             }
             if ui
@@ -1403,16 +1347,28 @@ impl UflApp {
             .max_height(280.0)
             .show(ui, |ui| {
                 if visible.is_empty() {
-                    ui.label("No workers in this filter.");
+                    ui.label("No workers yet.");
                     return;
                 }
                 for idx in visible {
                     let w = &self.prefs.workers[idx];
+                    let mut caps = Vec::new();
+                    if sheepit::is_sheepit_worker(w) {
+                        caps.push("S");
+                    }
+                    if flamenco::is_flamenco_worker(w) {
+                        caps.push("F");
+                    }
+                    let caps = if caps.is_empty() {
+                        "-".to_string()
+                    } else {
+                        caps.join("")
+                    };
                     let label = format!(
-                        "#{id} {name} [{}]",
-                        if w.enabled { "on" } else { "off" },
+                        "#{id} {name} [{caps}|{on}]",
                         id = w.id,
                         name = w.name,
+                        on = if w.enabled { "on" } else { "off" },
                     );
                     let selected = self.selected.contains(&idx);
                     let response = ui.selectable_label(selected, label);
