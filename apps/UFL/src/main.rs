@@ -2,6 +2,7 @@
 //! SheepIt / Flamenco operation mode, payload preview, OpenSSH Start/Stop/Attach/Flamenco ops.
 
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -17,11 +18,32 @@ use ufl_core::ssh::SshClient;
 use ufl_core::worker::{self, WorkerKind};
 
 fn main() -> eframe::Result<()> {
-    eframe::run_native(
+    // Keep panics and UI errors visible in `cargo run` / debug terminals.
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        eprintln!("[UFL] PANIC: {info}");
+        let _ = std::io::stderr().flush();
+        prev(info);
+    }));
+    eprintln!("[UFL] starting (errors stream to stderr)");
+    let _ = std::io::stderr().flush();
+
+    let result = eframe::run_native(
         "Unified Farm Launcher",
         native_options(),
         Box::new(|_cc| Ok(Box::new(UflApp::new()))),
-    )
+    );
+    if let Err(ref e) = result {
+        eprintln!("[UFL] ERROR: eframe exited: {e}");
+        let _ = std::io::stderr().flush();
+    }
+    result
+}
+
+/// Write a line to stderr and flush so `cargo run` shows it immediately.
+fn log_stderr(kind: &str, msg: &str) {
+    eprintln!("[UFL] {kind}: {msg}");
+    let _ = std::io::stderr().flush();
 }
 
 fn native_options() -> eframe::NativeOptions {
@@ -384,6 +406,26 @@ impl UflApp {
         app
     }
 
+    /// Update the status line and mirror to stderr (errors get an ERROR: prefix).
+    fn set_status(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        let lower = msg.to_ascii_lowercase();
+        let is_error = lower.contains("fail")
+            || lower.contains("error")
+            || lower.contains("unable")
+            || lower.contains("empty")
+            || lower.contains("does not have")
+            || lower.contains("required")
+            || lower.contains("missing")
+            || lower.contains("select a worker");
+        if is_error {
+            log_stderr("ERROR", &msg);
+        } else if !msg.is_empty() {
+            log_stderr("info", &msg);
+        }
+        self.status = msg;
+    }
+
     fn open_settings(&mut self) {
         self.apply_editor_to_active();
         self.dialog = Some(DialogKind::Settings(SettingsDraft::from_prefs(&self.prefs)));
@@ -397,7 +439,7 @@ impl UflApp {
     fn open_edit_worker(&mut self) {
         self.apply_editor_to_active();
         let Some(idx) = self.active else {
-            self.status = "Select a worker to edit.".into();
+            self.set_status("Select a worker to edit.");
             return;
         };
         let Some(worker) = self.prefs.workers.get(idx).cloned() else {
@@ -429,10 +471,10 @@ impl UflApp {
         self.jar_urls_edit = list_to_lines(&self.prefs.global_settings.sheepit_jar_urls);
         match prefs::save(&self.prefs) {
             Ok(()) => {
-                self.status = format!("Saved settings to {}", self.prefs_path_hint);
+                self.set_status(format!("Saved settings to {}", self.prefs_path_hint));
                 self.refresh_payload_preview();
             }
-            Err(e) => self.status = format!("Save settings failed: {e}"),
+            Err(e) => self.set_status(format!("Save settings failed: {e}")),
         }
     }
 
@@ -461,10 +503,10 @@ impl UflApp {
         self.sync_editor_from_active();
         match prefs::save(&self.prefs) {
             Ok(()) => {
-                self.status = format!("Saved worker '{name}' (#{id}) to {}", self.prefs_path_hint);
+                self.set_status(format!("Saved worker '{name}' (#{id}) to {}", self.prefs_path_hint));
                 self.refresh_payload_preview();
             }
-            Err(e) => self.status = format!("Save worker failed: {e}"),
+            Err(e) => self.set_status(format!("Save worker failed: {e}")),
         }
     }
 
@@ -807,25 +849,25 @@ impl UflApp {
             self.job_busy = false;
             match ev {
                 JobEvent::StartOk { name, mode } => {
-                    self.status = format!("Worker '{name}' ({mode}) started successfully.");
+                    self.set_status(format!("Worker '{name}' ({mode}) started successfully."));
                 }
                 JobEvent::StopOk { name, mode } => {
-                    self.status = format!("Stop command sent to worker '{name}' ({mode}).");
+                    self.set_status(format!("Stop command sent to worker '{name}' ({mode})."));
                 }
                 JobEvent::AttachOk { name, mode } => {
-                    self.status = format!("Attach session started for '{name}' ({mode}).");
+                    self.set_status(format!("Attach session started for '{name}' ({mode})."));
                 }
                 JobEvent::DeployBinariesOk { name } => {
-                    self.status = format!("Deployed Flamenco binaries to '{name}'.");
+                    self.set_status(format!("Deployed Flamenco binaries to '{name}'."));
                 }
                 JobEvent::DeployYamlOk { name } => {
-                    self.status = format!("Deployed flamenco-worker.yaml to '{name}'.");
+                    self.set_status(format!("Deployed flamenco-worker.yaml to '{name}'."));
                 }
                 JobEvent::ReviveOk { name } => {
-                    self.status = format!("Revived Flamenco worker '{name}'.");
+                    self.set_status(format!("Revived Flamenco worker '{name}'."));
                 }
                 JobEvent::Failed { action, detail } => {
-                    self.status = format!("Failed to {action} worker: {detail}");
+                    self.set_status(format!("Failed to {action} worker: {detail}"));
                 }
             }
         }
@@ -836,12 +878,12 @@ impl UflApp {
 
     fn start_active_worker(&mut self) {
         if self.job_busy {
-            self.status = "A remote job is already running.".into();
+            self.set_status("A remote job is already running.");
             return;
         }
         self.apply_editor_to_active();
         let Some(idx) = self.active else {
-            self.status = "Select a worker to start.".into();
+            self.set_status("Select a worker to start.");
             return;
         };
         let Some(worker) = self.prefs.workers.get(idx).cloned() else {
@@ -850,20 +892,20 @@ impl UflApp {
         let kind = self.operation_mode.worker_kind();
         let mode_name = self.operation_mode.display_name().to_string();
         if !self.active_supports_mode() {
-            self.status = format!(
+            self.set_status(format!(
                 "Worker '{}' does not have {mode_name} configured.",
                 worker.name
-            );
+            ));
             return;
         }
         if worker.ssh.host.trim().is_empty() {
-            self.status = "SSH host is empty.".into();
+            self.set_status("SSH host is empty.");
             return;
         }
         let global = self.prefs.global_settings.clone();
         let tx = self.job_tx.clone();
         self.job_busy = true;
-        self.status = format!("Starting {} on '{}'...", mode_name, worker.name);
+        self.set_status(format!("Starting {} on '{}'...", mode_name, worker.name));
         thread::spawn(move || {
             let ssh = SshClient::new();
             let result = worker::start_worker(&ssh, &worker, &global, kind);
@@ -882,12 +924,12 @@ impl UflApp {
 
     fn stop_active_worker(&mut self) {
         if self.job_busy {
-            self.status = "A remote job is already running.".into();
+            self.set_status("A remote job is already running.");
             return;
         }
         self.apply_editor_to_active();
         let Some(idx) = self.active else {
-            self.status = "Select a worker to stop.".into();
+            self.set_status("Select a worker to stop.");
             return;
         };
         let Some(worker) = self.prefs.workers.get(idx).cloned() else {
@@ -896,19 +938,19 @@ impl UflApp {
         let kind = self.operation_mode.worker_kind();
         let mode_name = self.operation_mode.display_name().to_string();
         if !self.active_supports_mode() {
-            self.status = format!(
+            self.set_status(format!(
                 "Worker '{}' does not have {mode_name} configured.",
                 worker.name
-            );
+            ));
             return;
         }
         if worker.ssh.host.trim().is_empty() {
-            self.status = "SSH host is empty.".into();
+            self.set_status("SSH host is empty.");
             return;
         }
         let tx = self.job_tx.clone();
         self.job_busy = true;
-        self.status = format!("Stopping {} on '{}'...", mode_name, worker.name);
+        self.set_status(format!("Stopping {} on '{}'...", mode_name, worker.name));
         thread::spawn(move || {
             let ssh = SshClient::new();
             let result = worker::stop_worker(&ssh, &worker, kind);
@@ -927,12 +969,12 @@ impl UflApp {
 
     fn attach_active_worker(&mut self) {
         if self.job_busy {
-            self.status = "A remote job is already running.".into();
+            self.set_status("A remote job is already running.");
             return;
         }
         self.apply_editor_to_active();
         let Some(idx) = self.active else {
-            self.status = "Select a worker to attach.".into();
+            self.set_status("Select a worker to attach.");
             return;
         };
         let Some(worker) = self.prefs.workers.get(idx).cloned() else {
@@ -941,19 +983,19 @@ impl UflApp {
         let kind = self.operation_mode.worker_kind();
         let mode_name = self.operation_mode.display_name().to_string();
         if !self.active_supports_mode() {
-            self.status = format!(
+            self.set_status(format!(
                 "Worker '{}' does not have {mode_name} configured.",
                 worker.name
-            );
+            ));
             return;
         }
         if worker.ssh.host.trim().is_empty() {
-            self.status = "SSH host is empty.".into();
+            self.set_status("SSH host is empty.");
             return;
         }
         let tx = self.job_tx.clone();
         self.job_busy = true;
-        self.status = format!("Attaching to {} on '{}'...", mode_name, worker.name);
+        self.set_status(format!("Attaching to {} on '{}'...", mode_name, worker.name));
         thread::spawn(move || {
             let ssh = SshClient::new();
             let result = worker::attach_worker(&ssh, &worker, kind);
@@ -973,23 +1015,23 @@ impl UflApp {
     /// Shared gates for Flamenco-only remote ops (deploy / revive).
     fn prepare_flamenco_job(&mut self, action: &str) -> Option<(WorkerConfig, GlobalSettings)> {
         if self.job_busy {
-            self.status = "A remote job is already running.".into();
+            self.set_status("A remote job is already running.");
             return None;
         }
         self.apply_editor_to_active();
         let Some(idx) = self.active else {
-            self.status = format!("Select a worker to {action}.");
+            self.set_status(format!("Select a worker to {action}."));
             return None;
         };
         let Some(worker) = self.prefs.workers.get(idx).cloned() else {
             return None;
         };
         if !flamenco::is_flamenco_worker(&worker) {
-            self.status = format!("Worker '{}' does not have Flamenco configured.", worker.name);
+            self.set_status(format!("Worker '{}' does not have Flamenco configured.", worker.name));
             return None;
         }
         if worker.ssh.host.trim().is_empty() {
-            self.status = "SSH host is empty.".into();
+            self.set_status("SSH host is empty.");
             return None;
         }
         Some((worker, self.prefs.global_settings.clone()))
@@ -1001,7 +1043,7 @@ impl UflApp {
         };
         let tx = self.job_tx.clone();
         self.job_busy = true;
-        self.status = format!("Deploying Flamenco binaries to '{}'...", worker.name);
+        self.set_status(format!("Deploying Flamenco binaries to '{}'...", worker.name));
         thread::spawn(move || {
             let ssh = SshClient::new();
             let result = flamenco_deploy::deploy_flamenco_binaries(&ssh, &worker, &global);
@@ -1023,7 +1065,7 @@ impl UflApp {
         };
         let tx = self.job_tx.clone();
         self.job_busy = true;
-        self.status = format!("Deploying flamenco-worker.yaml to '{}'...", worker.name);
+        self.set_status(format!("Deploying flamenco-worker.yaml to '{}'...", worker.name));
         thread::spawn(move || {
             let ssh = SshClient::new();
             let result = flamenco_deploy::deploy_flamenco_yaml(&ssh, &worker, &global);
@@ -1045,7 +1087,7 @@ impl UflApp {
         };
         let tx = self.job_tx.clone();
         self.job_busy = true;
-        self.status = format!("Reviving Flamenco worker '{}'...", worker.name);
+        self.set_status(format!("Reviving Flamenco worker '{}'...", worker.name));
         thread::spawn(move || {
             let ssh = SshClient::new();
             let result = flamenco_deploy::revive_flamenco_worker(&ssh, &worker, &global);
@@ -1207,14 +1249,14 @@ impl UflApp {
                 }
                 Err(FlamencoError::NotConfigured) => {
                     self.payload_preview.clear();
-                    self.status = format!(
+                    self.set_status(format!(
                         "Worker '{}' does not have Flamenco configured.",
                         worker.name
-                    );
+                    ));
                 }
                 Err(e) => {
                     self.payload_preview.clear();
-                    self.status = format!("Flamenco payload: {e}");
+                    self.set_status(format!("Flamenco payload: {e}"));
                 }
             },
             OperationMode::SheepIt => match sheepit::build_payload(worker, &self.prefs.global_settings)
@@ -1224,14 +1266,14 @@ impl UflApp {
                 }
                 Err(SheepItError::NotConfigured) => {
                     self.payload_preview.clear();
-                    self.status = format!(
+                    self.set_status(format!(
                         "Worker '{}' does not have SheepIt configured.",
                         worker.name
-                    );
+                    ));
                 }
                 Err(e) => {
                     self.payload_preview.clear();
-                    self.status = format!("SheepIt payload: {e}");
+                    self.set_status(format!("SheepIt payload: {e}"));
                 }
             },
         }
@@ -1258,16 +1300,16 @@ impl UflApp {
         self.paths_edit.clear();
         self.gpu_edit.clear();
         self.payload_preview.clear();
-        self.status = format!(
+        self.set_status(format!(
             "Removed {count} worker{}. Save prefs to persist.",
             if count == 1 { "" } else { "s" }
-        );
+        ));
         if !self.prefs.workers.is_empty() {
             self.select_first_visible();
-            self.status = format!(
+            self.set_status(format!(
                 "Removed {count} worker{}. Save prefs to persist.",
                 if count == 1 { "" } else { "s" }
-            );
+            ));
         }
     }
 
@@ -1275,10 +1317,10 @@ impl UflApp {
         self.apply_editor_to_active();
         match prefs::save(&self.prefs) {
             Ok(()) => {
-                self.status = format!("Saved prefs to {}", self.prefs_path_hint);
+                self.set_status(format!("Saved prefs to {}", self.prefs_path_hint));
                 self.refresh_payload_preview();
             }
-            Err(e) => self.status = format!("Save failed: {e}"),
+            Err(e) => self.set_status(format!("Save failed: {e}")),
         }
     }
 
@@ -1300,16 +1342,16 @@ impl UflApp {
         // Persist immediately so the next launch recalls the last mode.
         match prefs::save(&self.prefs) {
             Ok(()) => {
-                self.status = format!(
+                self.set_status(format!(
                     "Operation mode: {} (saved).",
                     self.operation_mode.display_name()
-                );
+                ));
             }
             Err(e) => {
-                self.status = format!(
+                self.set_status(format!(
                     "Operation mode: {}; save failed: {e}",
                     self.operation_mode.display_name()
-                );
+                ));
             }
         }
         self.refresh_payload_preview();
