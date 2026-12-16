@@ -10,7 +10,7 @@ use ufl_core::flamenco::{self, FlamencoError, DEFAULT_FLAMENCO_REMOTE_DIR, TASK_
 use ufl_core::flamenco_deploy;
 use ufl_core::prefs::{
     self, default_flamenco_task_types, lines_to_list, list_to_lines, next_worker_id, FlamencoConfig,
-    GlobalSettings, Prefs, SheepItConfig, SshConfig, WorkerConfig, WorkerTypeConfig,
+    GlobalSettings, OperationMode, Prefs, SheepItConfig, SshConfig, WorkerConfig, WorkerTypeConfig,
 };
 use ufl_core::sheepit::{self, SheepItError};
 use ufl_core::ssh::SshClient;
@@ -33,14 +33,15 @@ fn native_options() -> eframe::NativeOptions {
     }
 }
 
-/// Which backend Start/Stop/Attach will use (Avalonia `OperationMode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OperationMode {
-    SheepIt,
-    Flamenco,
+/// UI helpers for persisted [`OperationMode`].
+trait OperationModeUi {
+    fn toggle(self) -> Self;
+    fn display_name(self) -> &'static str;
+    fn toolbar_label(self) -> &'static str;
+    fn worker_kind(self) -> WorkerKind;
 }
 
-impl OperationMode {
+impl OperationModeUi for OperationMode {
     fn toggle(self) -> Self {
         match self {
             Self::SheepIt => Self::Flamenco,
@@ -376,10 +377,11 @@ impl UflApp {
         let _ = prefs::ensure_logs_dir();
         let jar_urls_edit = list_to_lines(&prefs.global_settings.sheepit_jar_urls);
         let (job_tx, job_rx) = mpsc::channel();
+        let operation_mode = prefs.operation_mode;
         let mut app = Self {
             prefs,
             prefs_path_hint,
-            operation_mode: OperationMode::SheepIt,
+            operation_mode,
             filter: FilterTab::All,
             selected: BTreeSet::new(),
             select_anchor: None,
@@ -1335,7 +1337,22 @@ impl UflApp {
     fn toggle_operation_mode(&mut self) {
         self.apply_editor_to_active();
         self.operation_mode = self.operation_mode.toggle();
-        self.status = format!("Operation mode: {}", self.operation_mode.display_name());
+        self.prefs.operation_mode = self.operation_mode;
+        // Persist immediately so the next launch recalls the last mode.
+        match prefs::save(&self.prefs) {
+            Ok(()) => {
+                self.status = format!(
+                    "Operation mode: {} (saved).",
+                    self.operation_mode.display_name()
+                );
+            }
+            Err(e) => {
+                self.status = format!(
+                    "Operation mode: {}; save failed: {e}",
+                    self.operation_mode.display_name()
+                );
+            }
+        }
         self.refresh_payload_preview();
     }
 

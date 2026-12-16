@@ -12,6 +12,24 @@ use serde::{Deserialize, Serialize};
 /// Root prefs document (Avalonia `workers.json` shape, camelCase).
 pub type Prefs = ConfigRoot;
 
+/// Last SheepIt / Flamenco operation mode (persisted; Flamenco is default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OperationMode {
+    #[default]
+    Flamenco,
+    SheepIt,
+}
+
+impl OperationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Flamenco => "flamenco",
+            Self::SheepIt => "sheepit",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigRoot {
@@ -19,6 +37,9 @@ pub struct ConfigRoot {
     pub workers: Vec<WorkerConfig>,
     #[serde(default)]
     pub global_settings: GlobalSettings,
+    /// Last toolbar operation mode; restored on next launch.
+    #[serde(default)]
+    pub operation_mode: OperationMode,
 }
 
 impl Default for ConfigRoot {
@@ -26,6 +47,7 @@ impl Default for ConfigRoot {
         Self {
             workers: Vec::new(),
             global_settings: GlobalSettings::default(),
+            operation_mode: OperationMode::Flamenco,
         }
     }
 }
@@ -330,6 +352,7 @@ mod tests {
                 flamenco_manager_url: "http://manager:8080/".into(),
                 ..GlobalSettings::default()
             },
+            operation_mode: OperationMode::Flamenco,
         };
         save_to_dir(&prefs, &dir).expect("save");
         let loaded = load_from_path(&dir.join("prefs.json"));
@@ -348,7 +371,15 @@ mod tests {
         assert!(text.contains("sheepitJarUrls"));
         assert!(text.contains("flamencoWorkerPath"));
         assert!(text.contains("flamencoTaskTypes"));
+        assert!(text.contains("\"operationMode\":\"flamenco\""));
         assert!(!text.contains("global_settings"));
+    }
+
+    #[test]
+    fn operation_mode_defaults_to_flamenco() {
+        assert_eq!(Prefs::default().operation_mode, OperationMode::Flamenco);
+        let loaded: Prefs = serde_json::from_str(r#"{"workers":[]}"#).expect("parse");
+        assert_eq!(loaded.operation_mode, OperationMode::Flamenco);
     }
 
     #[test]
