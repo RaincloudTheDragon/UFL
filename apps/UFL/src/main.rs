@@ -9,8 +9,8 @@ use eframe::egui;
 use ufl_core::flamenco::{self, FlamencoError, DEFAULT_FLAMENCO_REMOTE_DIR, TASK_TYPE_PRESETS};
 use ufl_core::flamenco_deploy;
 use ufl_core::prefs::{
-    self, lines_to_list, list_to_lines, next_worker_id, FlamencoConfig, GlobalSettings, Prefs,
-    SheepItConfig, SshConfig, WorkerConfig, WorkerTypeConfig,
+    self, default_flamenco_task_types, lines_to_list, list_to_lines, next_worker_id, FlamencoConfig,
+    GlobalSettings, Prefs, SheepItConfig, SshConfig, WorkerConfig, WorkerTypeConfig,
 };
 use ufl_core::sheepit::{self, SheepItError};
 use ufl_core::ssh::SshClient;
@@ -118,6 +118,8 @@ struct SettingsDraft {
     flamenco_worker_path: String,
     flamenco_worker_exe: String,
     flamenco_manager_url: String,
+    flamenco_task_types: Vec<String>,
+    flamenco_task_type_input: String,
 }
 
 impl SettingsDraft {
@@ -132,6 +134,8 @@ impl SettingsDraft {
             flamenco_worker_path: prefs.global_settings.flamenco_worker_path.clone(),
             flamenco_worker_exe: prefs.global_settings.flamenco_worker_exe.clone(),
             flamenco_manager_url: prefs.global_settings.flamenco_manager_url.clone(),
+            flamenco_task_types: prefs.global_settings.flamenco_task_types.clone(),
+            flamenco_task_type_input: String::new(),
         }
     }
 
@@ -144,6 +148,15 @@ impl SettingsDraft {
             flamenco_worker_exe: self.flamenco_worker_exe,
             flamenco_install_root: self.flamenco_install_root,
             flamenco_manager_url: self.flamenco_manager_url,
+            flamenco_task_types: self.flamenco_task_types,
+        }
+    }
+
+    fn toggle_task_type(&mut self, ty: &str) {
+        if let Some(i) = self.flamenco_task_types.iter().position(|t| t == ty) {
+            self.flamenco_task_types.remove(i);
+        } else {
+            self.flamenco_task_types.push(ty.to_string());
         }
     }
 }
@@ -201,7 +214,7 @@ impl WorkerEditDraft {
             flamenco_install_dir: String::new(),
             flamenco_manager_url: String::new(),
             task_types: if has_flamenco {
-                vec!["misc".into()]
+                prefs.global_settings.flamenco_task_types.clone()
             } else {
                 Vec::new()
             },
@@ -547,6 +560,44 @@ impl UflApp {
                                 ui.add_space(6.0);
                                 ui.label("Default Manager URL:");
                                 ui.text_edit_singleline(&mut draft.flamenco_manager_url);
+                                ui.add_space(6.0);
+                                ui.label("Default task_types (used when a worker list is empty):");
+                                ui.horizontal_wrapped(|ui| {
+                                    for preset in TASK_TYPE_PRESETS {
+                                        let on =
+                                            draft.flamenco_task_types.iter().any(|t| t == preset);
+                                        if ui.selectable_label(on, *preset).clicked() {
+                                            draft.toggle_task_type(preset);
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut draft.flamenco_task_type_input,
+                                        )
+                                        .desired_width(160.0)
+                                        .hint_text("custom type"),
+                                    );
+                                    if ui.button("Add type").clicked() {
+                                        let t = draft.flamenco_task_type_input.trim().to_string();
+                                        if !t.is_empty()
+                                            && !draft.flamenco_task_types.iter().any(|x| x == &t)
+                                        {
+                                            draft.flamenco_task_types.push(t);
+                                            draft.flamenco_task_type_input.clear();
+                                        }
+                                    }
+                                    if ui.button("Reset defaults").clicked() {
+                                        draft.flamenco_task_types = default_flamenco_task_types();
+                                    }
+                                });
+                                if !draft.flamenco_task_types.is_empty() {
+                                    ui.label(format!(
+                                        "Selected: {}",
+                                        draft.flamenco_task_types.join(", ")
+                                    ));
+                                }
                             }
                         }
                         ui.add_space(10.0);
@@ -1436,6 +1487,12 @@ impl UflApp {
                 {
                     self.refresh_payload_preview();
                 }
+                ui.label("Default task_types:");
+                ui.label(
+                    egui::RichText::new(self.prefs.global_settings.flamenco_task_types.join(", "))
+                        .small()
+                        .weak(),
+                );
             }
             OperationMode::SheepIt => {
                 ui.heading("SheepIt (global)");

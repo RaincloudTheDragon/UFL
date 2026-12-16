@@ -131,12 +131,26 @@ pub struct GlobalSettings {
     /// Default Flamenco Manager URL written into worker YAML.
     #[serde(default)]
     pub flamenco_manager_url: String,
+    /// Default worker `task_types` when a worker leaves its list empty.
+    #[serde(default = "default_flamenco_task_types")]
+    pub flamenco_task_types: Vec<String>,
 }
 
 fn default_sheepit_jar_urls() -> Vec<String> {
     vec![
         "https://www.sheepit-renderfarm.com/media/applet/client-latest.php".to_string(),
         "https://www.sheepit-renderfarm.com/media/applet/client-latest.jar".to_string(),
+    ]
+}
+
+/// Stock Flamenco Manager job-type style capabilities used as global defaults.
+pub fn default_flamenco_task_types() -> Vec<String> {
+    vec![
+        "blender".into(),
+        "file-management".into(),
+        "misc".into(),
+        "video-encoding".into(),
+        "ffmpeg".into(),
     ]
 }
 
@@ -150,6 +164,7 @@ impl Default for GlobalSettings {
             flamenco_worker_exe: String::new(),
             flamenco_install_root: String::new(),
             flamenco_manager_url: String::new(),
+            flamenco_task_types: default_flamenco_task_types(),
         }
     }
 }
@@ -332,7 +347,26 @@ mod tests {
         assert!(text.contains("globalSettings"));
         assert!(text.contains("sheepitJarUrls"));
         assert!(text.contains("flamencoWorkerPath"));
+        assert!(text.contains("flamencoTaskTypes"));
         assert!(!text.contains("global_settings"));
+    }
+
+    #[test]
+    fn default_flamenco_task_types_stock() {
+        assert_eq!(
+            default_flamenco_task_types(),
+            vec![
+                "blender",
+                "file-management",
+                "misc",
+                "video-encoding",
+                "ffmpeg"
+            ]
+        );
+        assert_eq!(
+            Prefs::default().global_settings.flamenco_task_types,
+            default_flamenco_task_types()
+        );
     }
 
     #[test]

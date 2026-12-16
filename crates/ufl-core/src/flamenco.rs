@@ -12,9 +12,13 @@ pub const DEFAULT_WORKER_EXE: &str = "flamenco-worker.exe";
 /// Default remote install/cwd when neither worker nor global path is set.
 pub const DEFAULT_FLAMENCO_REMOTE_DIR: &str = r"C:\Program Files\Blender Foundation\Flamenco";
 
-/// Common capability task types (GigaMux / farm routing); custom values still allowed in UI.
+/// Common capability task types (stock Flamenco + GigaMux); custom values still allowed in UI.
 pub const TASK_TYPE_PRESETS: &[&str] = &[
+    "blender",
+    "file-management",
     "misc",
+    "video-encoding",
+    "ffmpeg",
     "nvenc",
     "nvenc-turing",
     "nvenc-ampere",
@@ -96,7 +100,7 @@ impl FlamencoResolved {
             network_drives: non_empty_lines(&flamenco.network_drives),
             network_paths: non_empty_lines(&flamenco.network_paths),
             manager_url,
-            task_types: non_empty_lines(&flamenco.task_types),
+            task_types: resolve_task_types(flamenco, global),
         })
     }
 }
@@ -133,6 +137,15 @@ fn resolve_manager_url(flamenco: &FlamencoConfig, global: &GlobalSettings) -> St
         .trim()
         .trim_end_matches('/')
         .to_string()
+}
+
+/// Per-worker `task_types` when non-empty; otherwise global defaults.
+fn resolve_task_types(flamenco: &FlamencoConfig, global: &GlobalSettings) -> Vec<String> {
+    let worker_types = non_empty_lines(&flamenco.task_types);
+    if !worker_types.is_empty() {
+        return worker_types;
+    }
+    non_empty_lines(&global.flamenco_task_types)
 }
 
 fn non_empty_lines(items: &[String]) -> Vec<String> {
@@ -389,6 +402,17 @@ mod tests {
         assert_eq!(
             render_worker_yaml("http://m", &[]),
             Err(FlamencoError::MissingTaskTypes)
+        );
+    }
+
+    #[test]
+    fn empty_worker_task_types_use_global_defaults() {
+        let mut worker = sample_worker();
+        worker.worker_types.flamenco.as_mut().unwrap().task_types.clear();
+        let resolved = FlamencoResolved::from_prefs(&worker, &sample_global()).expect("ok");
+        assert_eq!(
+            resolved.task_types,
+            crate::prefs::default_flamenco_task_types()
         );
     }
 }
