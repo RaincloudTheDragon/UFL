@@ -349,7 +349,8 @@ enum DialogAction {
 
 struct UflApp {
     prefs: Prefs,
-    prefs_path_hint: String,
+    /// Set when prefs mutate; flushed by [`Self::autosave_prefs`].
+    prefs_dirty: bool,
     operation_mode: OperationMode,
     /// Selected worker indices into `prefs.workers`.
     selected: BTreeSet<usize>,
@@ -377,16 +378,13 @@ struct UflApp {
 impl UflApp {
     fn new() -> Self {
         let prefs = prefs::load();
-        let prefs_path_hint = prefs::prefs_dir()
-            .map(|d| d.join("prefs.json").display().to_string())
-            .unwrap_or_else(|| "(prefs path unavailable)".into());
         let _ = prefs::ensure_logs_dir();
         let jar_urls_edit = list_to_lines(&prefs.global_settings.sheepit_jar_urls);
         let (job_tx, job_rx) = mpsc::channel();
         let operation_mode = prefs.operation_mode;
         let mut app = Self {
             prefs,
-            prefs_path_hint,
+            prefs_dirty: false,
             operation_mode,
             selected: BTreeSet::new(),
             select_anchor: None,
@@ -469,12 +467,11 @@ impl UflApp {
     fn apply_settings_ok(&mut self, draft: SettingsDraft) {
         self.prefs.global_settings = draft.into_global_settings();
         self.jar_urls_edit = list_to_lines(&self.prefs.global_settings.sheepit_jar_urls);
-        match prefs::save(&self.prefs) {
-            Ok(()) => {
-                self.set_status(format!("Saved settings to {}", self.prefs_path_hint));
-                self.refresh_payload_preview();
-            }
-            Err(e) => self.set_status(format!("Save settings failed: {e}")),
+        self.mark_prefs_dirty();
+        self.autosave_prefs();
+        self.refresh_payload_preview();
+        if !self.prefs_dirty {
+            self.set_status("Settings saved.");
         }
     }
 
@@ -501,12 +498,11 @@ impl UflApp {
         self.select_anchor = Some(idx);
         self.active = Some(idx);
         self.sync_editor_from_active();
-        match prefs::save(&self.prefs) {
-            Ok(()) => {
-                self.set_status(format!("Saved worker '{name}' (#{id}) to {}", self.prefs_path_hint));
-                self.refresh_payload_preview();
-            }
-            Err(e) => self.set_status(format!("Save worker failed: {e}")),
+        self.mark_prefs_dirty();
+        self.autosave_prefs();
+        self.refresh_payload_preview();
+        if !self.prefs_dirty {
+            self.set_status(format!("Saved worker '{name}' (#{id})."));
         }
     }
 
@@ -1301,27 +1297,32 @@ impl UflApp {
         self.paths_edit.clear();
         self.gpu_edit.clear();
         self.payload_preview.clear();
+        self.mark_prefs_dirty();
+        self.autosave_prefs();
         self.set_status(format!(
-            "Removed {count} worker{}. Save prefs to persist.",
+            "Removed {count} worker{}.",
             if count == 1 { "" } else { "s" }
         ));
         if !self.prefs.workers.is_empty() {
             self.select_first_visible();
-            self.set_status(format!(
-                "Removed {count} worker{}. Save prefs to persist.",
-                if count == 1 { "" } else { "s" }
-            ));
         }
     }
 
-    fn save_prefs(&mut self) {
+    fn mark_prefs_dirty(&mut self) {
+        self.prefs_dirty = true;
+    }
+
+    /// Write prefs when dirty. Quiet on success; status line only on failure.
+    fn autosave_prefs(&mut self) {
+        if !self.prefs_dirty {
+            return;
+        }
         self.apply_editor_to_active();
         match prefs::save(&self.prefs) {
             Ok(()) => {
-                self.set_status(format!("Saved prefs to {}", self.prefs_path_hint));
-                self.refresh_payload_preview();
+                self.prefs_dirty = false;
             }
-            Err(e) => self.set_status(format!("Save failed: {e}")),
+            Err(e) => self.set_status(format!("Autosave failed: {e}")),
         }
     }
 
@@ -1340,21 +1341,9 @@ impl UflApp {
         self.apply_editor_to_active();
         self.operation_mode = self.operation_mode.toggle();
         self.prefs.operation_mode = self.operation_mode;
-        // Persist immediately so the next launch recalls the last mode.
-        match prefs::save(&self.prefs) {
-            Ok(()) => {
-                self.set_status(format!(
-                    "Operation mode: {} (saved).",
-                    self.operation_mode.display_name()
-                ));
-            }
-            Err(e) => {
-                self.set_status(format!(
-                    "Operation mode: {}; save failed: {e}",
-                    self.operation_mode.display_name()
-                ));
-            }
-        }
+        self.mark_prefs_dirty();
+        self.autosave_prefs();
+        self.set_status(format!("Operation mode: {}.", self.operation_mode.display_name()));
         self.refresh_payload_preview();
     }
 
@@ -1473,6 +1462,7 @@ impl UflApp {
                     .text_edit_singleline(&mut self.prefs.global_settings.flamenco_install_root)
                     .changed()
                 {
+                    self.mark_prefs_dirty();
                     self.refresh_payload_preview();
                 }
                 ui.label(format!(
@@ -1487,6 +1477,7 @@ impl UflApp {
                     )
                     .changed()
                 {
+                    self.mark_prefs_dirty();
                     self.refresh_payload_preview();
                 }
                 ui.label("Executable name (empty = flamenco-worker.exe):");
@@ -1494,6 +1485,7 @@ impl UflApp {
                     .text_edit_singleline(&mut self.prefs.global_settings.flamenco_worker_exe)
                     .changed()
                 {
+                    self.mark_prefs_dirty();
                     self.refresh_payload_preview();
                 }
                 ui.label("Default Manager URL:");
@@ -1501,6 +1493,7 @@ impl UflApp {
                     .text_edit_singleline(&mut self.prefs.global_settings.flamenco_manager_url)
                     .changed()
                 {
+                    self.mark_prefs_dirty();
                     self.refresh_payload_preview();
                 }
                 ui.label("Default task_types:");
@@ -1517,6 +1510,7 @@ impl UflApp {
                     .text_edit_singleline(&mut self.prefs.global_settings.sheep_it_username)
                     .changed()
                 {
+                    self.mark_prefs_dirty();
                     self.refresh_payload_preview();
                 }
                 ui.label("Render key:");
@@ -1524,6 +1518,7 @@ impl UflApp {
                     .text_edit_singleline(&mut self.prefs.global_settings.sheep_it_render_key)
                     .changed()
                 {
+                    self.mark_prefs_dirty();
                     self.refresh_payload_preview();
                 }
                 ui.label("JAR URLs (one per line):");
@@ -1535,6 +1530,7 @@ impl UflApp {
                     )
                     .changed()
                 {
+                    self.mark_prefs_dirty();
                     self.refresh_payload_preview();
                 }
             }
@@ -1561,23 +1557,40 @@ impl UflApp {
 
         {
             let worker = &mut self.prefs.workers[idx];
+            let mut touched = false;
             ui.horizontal(|ui| {
                 ui.label("Name");
-                ui.text_edit_singleline(&mut worker.name);
+                if ui.text_edit_singleline(&mut worker.name).changed() {
+                    touched = true;
+                }
             });
-            ui.checkbox(&mut worker.enabled, "Enabled");
+            if ui.checkbox(&mut worker.enabled, "Enabled").changed() {
+                touched = true;
+            }
             ui.horizontal(|ui| {
                 ui.label("SSH host");
-                ui.text_edit_singleline(&mut worker.ssh.host);
+                if ui.text_edit_singleline(&mut worker.ssh.host).changed() {
+                    touched = true;
+                }
             });
             ui.horizontal(|ui| {
                 ui.label("Port");
-                ui.add(egui::DragValue::new(&mut worker.ssh.port).range(1..=65535));
+                if ui
+                    .add(egui::DragValue::new(&mut worker.ssh.port).range(1..=65535))
+                    .changed()
+                {
+                    touched = true;
+                }
             });
             ui.horizontal(|ui| {
                 ui.label("SSH args");
-                ui.text_edit_singleline(&mut worker.ssh.args);
+                if ui.text_edit_singleline(&mut worker.ssh.args).changed() {
+                    touched = true;
+                }
             });
+            if touched {
+                self.mark_prefs_dirty();
+            }
         }
 
         ui.add_space(8.0);
@@ -1588,6 +1601,7 @@ impl UflApp {
                     ui.label("This worker has no Flamenco configuration.");
                     if ui.button("Enable Flamenco on this worker").clicked() {
                         flamenco::ensure_flamenco(&mut self.prefs.workers[idx]);
+                        self.mark_prefs_dirty();
                         self.sync_editor_from_active();
                     }
                 } else {
@@ -1600,6 +1614,7 @@ impl UflApp {
                         )
                         .changed()
                     {
+                        self.mark_prefs_dirty();
                         self.refresh_payload_preview();
                     }
                     ui.label("Network UNC paths (one per line):");
@@ -1611,6 +1626,7 @@ impl UflApp {
                         )
                         .changed()
                     {
+                        self.mark_prefs_dirty();
                         self.refresh_payload_preview();
                     }
                 }
@@ -1621,11 +1637,13 @@ impl UflApp {
                     ui.label("This worker has no SheepIt configuration.");
                     if ui.button("Enable SheepIt on this worker").clicked() {
                         sheepit::ensure_sheepit(&mut self.prefs.workers[idx]);
+                        self.mark_prefs_dirty();
                         self.sync_editor_from_active();
                     }
                 } else {
                     ui.label("GPU device id (SheepIt -gpu):");
                     if ui.text_edit_singleline(&mut self.gpu_edit).changed() {
+                        self.mark_prefs_dirty();
                         self.refresh_payload_preview();
                     }
                 }
@@ -1674,9 +1692,6 @@ impl eframe::App for UflApp {
             ui.horizontal(|ui| {
                 ui.heading("Unified Farm Launcher");
                 ui.separator();
-                if ui.button("Save prefs").clicked() {
-                    self.save_prefs();
-                }
                 if ui
                     .button("Settings")
                     .on_hover_text("Global SheepIt / Flamenco settings")
@@ -1744,7 +1759,6 @@ impl eframe::App for UflApp {
                     {
                         self.toggle_operation_mode();
                     }
-                    ui.label(egui::RichText::new(&self.prefs_path_hint).small());
                 });
             });
             if self.job_busy {
@@ -1774,5 +1788,13 @@ impl eframe::App for UflApp {
         });
 
         self.show_dialogs(ui.ctx());
+        // Flush while not typing so mid-keystroke edits batch into one write.
+        if self.prefs_dirty && !ui.ctx().egui_wants_keyboard_input() {
+            self.autosave_prefs();
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.autosave_prefs();
     }
 }
