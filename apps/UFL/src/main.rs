@@ -207,7 +207,51 @@ enum JobEvent {
     DeployBinariesOk { name: String, detail: String },
     DeployYamlOk { name: String },
     ReviveOk { name: String },
-    Failed { action: String, detail: String },
+    Failed { action: String, name: String, detail: String },
+    /// Ends a selection-scoped batch; clears `job_busy`. Optional summary for multi-worker runs.
+    BatchFinished { summary: Option<String> },
+}
+
+/// Remote toolbar op applied to each selected (eligible) worker.
+#[derive(Clone, Copy)]
+enum BatchOp {
+    Start,
+    Stop,
+    Attach,
+    DeployBinaries,
+    DeployYaml,
+    Revive,
+}
+
+impl BatchOp {
+    fn progress_verb(self) -> &'static str {
+        match self {
+            Self::Start => "Starting",
+            Self::Stop => "Stopping",
+            Self::Attach => "Attaching",
+            Self::DeployBinaries => "Deploying binaries to",
+            Self::DeployYaml => "Deploying YAML to",
+            Self::Revive => "Reviving",
+        }
+    }
+
+    fn done_verb(self) -> &'static str {
+        match self {
+            Self::Start => "Start",
+            Self::Stop => "Stop",
+            Self::Attach => "Attach",
+            Self::DeployBinaries => "Deploy binaries",
+            Self::DeployYaml => "Deploy YAML",
+            Self::Revive => "Revive",
+        }
+    }
+
+    fn requires_flamenco(self) -> bool {
+        matches!(
+            self,
+            Self::DeployBinaries | Self::DeployYaml | Self::Revive
+        )
+    }
 }
 
 /// SheepIt GPU presets from Avalonia WorkerEditWindow (custom values still allowed).
@@ -1074,7 +1118,6 @@ impl UflApp {
 
     fn poll_jobs(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.job_rx.try_recv() {
-            self.job_busy = false;
             match ev {
                 JobEvent::StartOk { name, mode } => {
                     self.set_status(format!("Worker '{name}' ({mode}) started successfully."));
@@ -1094,8 +1137,14 @@ impl UflApp {
                 JobEvent::ReviveOk { name } => {
                     self.set_status(format!("Revived Flamenco worker '{name}'."));
                 }
-                JobEvent::Failed { action, detail } => {
-                    self.set_status(format!("Failed to {action} worker: {detail}"));
+                JobEvent::Failed { action, name, detail } => {
+                    self.set_status(format!("Failed to {action} '{name}': {detail}"));
+                }
+                JobEvent::BatchFinished { summary } => {
+                    self.job_busy = false;
+                    if let Some(summary) = summary {
+                        self.set_status(summary);
+                    }
                 }
             }
         }
@@ -1104,231 +1153,258 @@ impl UflApp {
         }
     }
 
-    fn start_active_worker(&mut self) {
+    /// Selected workers in list order (stable batch order).
+    fn selected_workers_ordered(&self) -> Vec<WorkerConfig> {
+        let mut idxs: Vec<usize> = self.selected.iter().copied().collect();
+        idxs.sort_unstable();
+        idxs.into_iter()
+            .filter_map(|i| self.prefs.workers.get(i).cloned())
+            .collect()
+    }
+
+    fn worker_supports_mode(worker: &WorkerConfig, mode: OperationMode) -> bool {
+        match mode {
+            OperationMode::SheepIt => sheepit::is_sheepit_worker(worker),
+            OperationMode::Flamenco => flamenco::is_flamenco_worker(worker),
+        }
+    }
+
+    /// True when at least one selected worker can run Start/Stop/Attach for the current mode.
+    fn selection_supports_mode(&self) -> bool {
+        self.selected.iter().any(|&i| {
+            self.prefs
+                .workers
+                .get(i)
+                .is_some_and(|w| Self::worker_supports_mode(w, self.operation_mode))
+        })
+    }
+
+    /// True when at least one selected worker has Flamenco configured.
+    fn selection_has_flamenco(&self) -> bool {
+        self.selected.iter().any(|&i| {
+            self.prefs
+                .workers
+                .get(i)
+                .is_some_and(flamenco::is_flamenco_worker)
+        })
+    }
+
+    /// Filter selection into runnable targets; skip/log workers missing mode/Flamenco/SSH host.
+    fn prepare_selected_targets(
+        &mut self,
+        op: BatchOp,
+    ) -> Option<(Vec<WorkerConfig>, GlobalSettings, WorkerKind, String)> {
         if self.job_busy {
             self.set_status("A remote job is already running.");
-            return;
+            return None;
         }
         self.apply_editor_to_active();
-        let Some(idx) = self.active else {
-            self.set_status("Select a worker to start.");
-            return;
-        };
-        let Some(worker) = self.prefs.workers.get(idx).cloned() else {
-            return;
-        };
-        let kind = self.operation_mode.worker_kind();
-        let mode_name = self.operation_mode.display_name().to_string();
-        if !self.active_supports_mode() {
-            self.set_status(format!(
-                "Worker '{}' does not have {mode_name} configured.",
-                worker.name
-            ));
-            return;
+        if self.selected.is_empty() {
+            self.set_status(format!("Select a worker to {}.", op.done_verb().to_ascii_lowercase()));
+            return None;
         }
-        if worker.ssh.host.trim().is_empty() {
-            self.set_status("SSH host is empty.");
-            return;
-        }
+
+        let mode = self.operation_mode;
+        let mode_name = mode.display_name().to_string();
+        let kind = mode.worker_kind();
         let global = self.prefs.global_settings.clone();
-        let tx = self.job_tx.clone();
-        self.job_busy = true;
-        self.set_status_verbose(format!("Starting {} on '{}'...", mode_name, worker.name));
-        thread::spawn(move || {
-            let ssh = SshClient::new();
-            let result = worker::start_worker(&ssh, &worker, &global, kind);
-            let _ = tx.send(match result {
-                Ok(()) => JobEvent::StartOk {
-                    name: worker.name,
-                    mode: mode_name,
-                },
-                Err(e) => JobEvent::Failed {
-                    action: "start".into(),
-                    detail: e.to_string(),
-                },
-            });
-        });
-    }
+        let mut targets = Vec::new();
+        let mut skipped = Vec::new();
 
-    fn stop_active_worker(&mut self) {
-        if self.job_busy {
-            self.set_status("A remote job is already running.");
-            return;
+        for worker in self.selected_workers_ordered() {
+            if op.requires_flamenco() {
+                if !flamenco::is_flamenco_worker(&worker) {
+                    skipped.push(format!("'{}' (no Flamenco)", worker.name));
+                    continue;
+                }
+            } else if !Self::worker_supports_mode(&worker, mode) {
+                skipped.push(format!("'{}' (no {mode_name})", worker.name));
+                continue;
+            }
+            if worker.ssh.host.trim().is_empty() {
+                skipped.push(format!("'{}' (empty SSH host)", worker.name));
+                continue;
+            }
+            targets.push(worker);
         }
-        self.apply_editor_to_active();
-        let Some(idx) = self.active else {
-            self.set_status("Select a worker to stop.");
-            return;
-        };
-        let Some(worker) = self.prefs.workers.get(idx).cloned() else {
-            return;
-        };
-        let kind = self.operation_mode.worker_kind();
-        let mode_name = self.operation_mode.display_name().to_string();
-        if !self.active_supports_mode() {
-            self.set_status(format!(
-                "Worker '{}' does not have {mode_name} configured.",
-                worker.name
+
+        if !skipped.is_empty() {
+            self.set_status_verbose(format!(
+                "Skipping {}: {}.",
+                skipped.len(),
+                skipped.join(", ")
             ));
-            return;
         }
-        if worker.ssh.host.trim().is_empty() {
-            self.set_status("SSH host is empty.");
-            return;
-        }
-        let tx = self.job_tx.clone();
-        self.job_busy = true;
-        self.set_status_verbose(format!("Stopping {} on '{}'...", mode_name, worker.name));
-        thread::spawn(move || {
-            let ssh = SshClient::new();
-            let result = worker::stop_worker(&ssh, &worker, kind);
-            let _ = tx.send(match result {
-                Ok(()) => JobEvent::StopOk {
-                    name: worker.name,
-                    mode: mode_name,
-                },
-                Err(e) => JobEvent::Failed {
-                    action: "stop".into(),
-                    detail: e.to_string(),
-                },
-            });
-        });
-    }
-
-    fn attach_active_worker(&mut self) {
-        if self.job_busy {
-            self.set_status("A remote job is already running.");
-            return;
-        }
-        self.apply_editor_to_active();
-        let Some(idx) = self.active else {
-            self.set_status("Select a worker to attach.");
-            return;
-        };
-        let Some(worker) = self.prefs.workers.get(idx).cloned() else {
-            return;
-        };
-        let kind = self.operation_mode.worker_kind();
-        let mode_name = self.operation_mode.display_name().to_string();
-        if !self.active_supports_mode() {
+        if targets.is_empty() {
+            let need = if op.requires_flamenco() {
+                "Flamenco".to_string()
+            } else {
+                mode_name
+            };
             self.set_status(format!(
-                "Worker '{}' does not have {mode_name} configured.",
-                worker.name
+                "No selected workers are ready to {} ({need}).",
+                op.done_verb().to_ascii_lowercase()
             ));
-            return;
+            return None;
         }
-        if worker.ssh.host.trim().is_empty() {
-            self.set_status("SSH host is empty.");
-            return;
-        }
-        let tx = self.job_tx.clone();
-        self.job_busy = true;
-        self.set_status_verbose(format!("Attaching to {} on '{}'...", mode_name, worker.name));
-        thread::spawn(move || {
-            let ssh = SshClient::new();
-            let result = worker::attach_worker(&ssh, &worker, kind);
-            let _ = tx.send(match result {
-                Ok(()) => JobEvent::AttachOk {
-                    name: worker.name,
-                    mode: mode_name,
-                },
-                Err(e) => JobEvent::Failed {
-                    action: "attach".into(),
-                    detail: e.to_string(),
-                },
-            });
-        });
+        Some((targets, global, kind, mode_name))
     }
 
-    /// Shared gates for Flamenco-only remote ops (deploy / revive).
-    fn prepare_flamenco_job(&mut self, action: &str) -> Option<(WorkerConfig, GlobalSettings)> {
-        if self.job_busy {
-            self.set_status("A remote job is already running.");
-            return None;
-        }
-        self.apply_editor_to_active();
-        let Some(idx) = self.active else {
-            self.set_status(format!("Select a worker to {action}."));
-            return None;
-        };
-        let Some(worker) = self.prefs.workers.get(idx).cloned() else {
-            return None;
-        };
-        if !flamenco::is_flamenco_worker(&worker) {
-            self.set_status(format!("Worker '{}' does not have Flamenco configured.", worker.name));
-            return None;
-        }
-        if worker.ssh.host.trim().is_empty() {
-            self.set_status("SSH host is empty.");
-            return None;
-        }
-        Some((worker, self.prefs.global_settings.clone()))
-    }
-
-    fn deploy_flamenco_binaries_active(&mut self) {
-        let Some((worker, global)) = self.prepare_flamenco_job("deploy binaries") else {
+    /// Run `op` sequentially on each eligible selected worker.
+    fn run_selected_batch(&mut self, op: BatchOp) {
+        let Some((workers, global, kind, mode_name)) = self.prepare_selected_targets(op) else {
             return;
         };
+        let count = workers.len();
         let tx = self.job_tx.clone();
         self.job_busy = true;
-        self.set_status_verbose(format!("Deploying Flamenco binaries to '{}'...", worker.name));
-        thread::spawn(move || {
-            let ssh = SshClient::new();
-            let result = flamenco_deploy::deploy_flamenco_binaries(&ssh, &worker, &global);
-            let _ = tx.send(match result {
-                Ok(detail) => JobEvent::DeployBinariesOk {
-                    name: worker.name,
-                    detail,
-                },
-                Err(e) => JobEvent::Failed {
-                    action: "deploy binaries for".into(),
-                    detail: e.to_string(),
-                },
-            });
-        });
-    }
-
-    fn deploy_flamenco_yaml_active(&mut self) {
-        let Some((worker, global)) = self.prepare_flamenco_job("deploy YAML") else {
-            return;
+        let names = workers
+            .iter()
+            .map(|w| format!("'{}'", w.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let plural = if count == 1 { "" } else { "s" };
+        let progress = match op {
+            BatchOp::Start | BatchOp::Stop => {
+                format!(
+                    "{} {mode_name} on {count} worker{plural}: {names}...",
+                    op.progress_verb()
+                )
+            }
+            BatchOp::Attach => {
+                format!("Attaching to {mode_name} on {count} worker{plural}: {names}...")
+            }
+            BatchOp::DeployBinaries => {
+                format!("Deploying Flamenco binaries to {count} worker{plural}: {names}...")
+            }
+            BatchOp::DeployYaml => {
+                format!("Deploying flamenco-worker.yaml to {count} worker{plural}: {names}...")
+            }
+            BatchOp::Revive => {
+                format!("Reviving {count} Flamenco worker{plural}: {names}...")
+            }
         };
-        let tx = self.job_tx.clone();
-        self.job_busy = true;
-        self.set_status_verbose(format!("Deploying flamenco-worker.yaml to '{}'...", worker.name));
-        thread::spawn(move || {
-            let ssh = SshClient::new();
-            let result = flamenco_deploy::deploy_flamenco_yaml(&ssh, &worker, &global);
-            let _ = tx.send(match result {
-                Ok(()) => JobEvent::DeployYamlOk {
-                    name: worker.name,
-                },
-                Err(e) => JobEvent::Failed {
-                    action: "deploy YAML for".into(),
-                    detail: e.to_string(),
-                },
-            });
-        });
-    }
+        self.set_status_verbose(progress);
 
-    fn revive_flamenco_active(&mut self) {
-        let Some((worker, global)) = self.prepare_flamenco_job("revive") else {
-            return;
-        };
-        let tx = self.job_tx.clone();
-        self.job_busy = true;
-        self.set_status_verbose(format!("Reviving Flamenco worker '{}'...", worker.name));
         thread::spawn(move || {
             let ssh = SshClient::new();
-            let result = flamenco_deploy::revive_flamenco_worker(&ssh, &worker, &global);
-            let _ = tx.send(match result {
-                Ok(()) => JobEvent::ReviveOk {
-                    name: worker.name,
-                },
-                Err(e) => JobEvent::Failed {
-                    action: "revive".into(),
-                    detail: e.to_string(),
-                },
-            });
+            let mut ok = 0usize;
+            let mut fail = 0usize;
+            for worker in workers {
+                let name = worker.name.clone();
+                let ev = match op {
+                    BatchOp::Start => match worker::start_worker(&ssh, &worker, &global, kind) {
+                        Ok(()) => {
+                            ok += 1;
+                            JobEvent::StartOk {
+                                name,
+                                mode: mode_name.clone(),
+                            }
+                        }
+                        Err(e) => {
+                            fail += 1;
+                            JobEvent::Failed {
+                                action: "start".into(),
+                                name,
+                                detail: e.to_string(),
+                            }
+                        }
+                    },
+                    BatchOp::Stop => match worker::stop_worker(&ssh, &worker, kind) {
+                        Ok(()) => {
+                            ok += 1;
+                            JobEvent::StopOk {
+                                name,
+                                mode: mode_name.clone(),
+                            }
+                        }
+                        Err(e) => {
+                            fail += 1;
+                            JobEvent::Failed {
+                                action: "stop".into(),
+                                name,
+                                detail: e.to_string(),
+                            }
+                        }
+                    },
+                    BatchOp::Attach => match worker::attach_worker(&ssh, &worker, kind) {
+                        Ok(()) => {
+                            ok += 1;
+                            JobEvent::AttachOk {
+                                name,
+                                mode: mode_name.clone(),
+                            }
+                        }
+                        Err(e) => {
+                            fail += 1;
+                            JobEvent::Failed {
+                                action: "attach".into(),
+                                name,
+                                detail: e.to_string(),
+                            }
+                        }
+                    },
+                    BatchOp::DeployBinaries => {
+                        match flamenco_deploy::deploy_flamenco_binaries(&ssh, &worker, &global) {
+                            Ok(detail) => {
+                                ok += 1;
+                                JobEvent::DeployBinariesOk { name, detail }
+                            }
+                            Err(e) => {
+                                fail += 1;
+                                JobEvent::Failed {
+                                    action: "deploy binaries to".into(),
+                                    name,
+                                    detail: e.to_string(),
+                                }
+                            }
+                        }
+                    }
+                    BatchOp::DeployYaml => {
+                        match flamenco_deploy::deploy_flamenco_yaml(&ssh, &worker, &global) {
+                            Ok(()) => {
+                                ok += 1;
+                                JobEvent::DeployYamlOk { name }
+                            }
+                            Err(e) => {
+                                fail += 1;
+                                JobEvent::Failed {
+                                    action: "deploy YAML to".into(),
+                                    name,
+                                    detail: e.to_string(),
+                                }
+                            }
+                        }
+                    }
+                    BatchOp::Revive => {
+                        match flamenco_deploy::revive_flamenco_worker(&ssh, &worker, &global) {
+                            Ok(()) => {
+                                ok += 1;
+                                JobEvent::ReviveOk { name }
+                            }
+                            Err(e) => {
+                                fail += 1;
+                                JobEvent::Failed {
+                                    action: "revive".into(),
+                                    name,
+                                    detail: e.to_string(),
+                                }
+                            }
+                        }
+                    }
+                };
+                let _ = tx.send(ev);
+            }
+
+            let summary = if count > 1 {
+                Some(format!(
+                    "{} finished: {ok} ok, {fail} failed ({count} workers).",
+                    op.done_verb()
+                ))
+            } else {
+                None
+            };
+            let _ = tx.send(JobEvent::BatchFinished { summary });
         });
     }
 
@@ -1427,19 +1503,6 @@ impl UflApp {
         if worker.worker_types.sheepit.is_some() {
             let sheepit = sheepit::ensure_sheepit(worker);
             sheepit.gpu = self.gpu_edit.trim().to_string();
-        }
-    }
-
-    fn active_supports_mode(&self) -> bool {
-        let Some(idx) = self.active else {
-            return false;
-        };
-        let Some(worker) = self.prefs.workers.get(idx) else {
-            return false;
-        };
-        match self.operation_mode {
-            OperationMode::SheepIt => sheepit::is_sheepit_worker(worker),
-            OperationMode::Flamenco => flamenco::is_flamenco_worker(worker),
         }
     }
 
@@ -1878,47 +1941,60 @@ impl eframe::App for UflApp {
                     self.open_settings();
                 }
                 ui.add_enabled_ui(!self.job_busy, |ui| {
-                    if ui.button("Start").on_hover_text("Start active worker for current mode").clicked()
-                    {
-                        self.start_active_worker();
-                    }
-                    if ui.button("Stop").on_hover_text("Stop active worker for current mode").clicked()
-                    {
-                        self.stop_active_worker();
-                    }
-                    if ui
-                        .button("Attach")
-                        .on_hover_text("Open interactive SSH log session for current mode")
-                        .clicked()
-                    {
-                        self.attach_active_worker();
-                    }
-                    let flamenco_ops = self.active.is_some()
-                        && self
-                            .active
-                            .and_then(|i| self.prefs.workers.get(i))
-                            .is_some_and(flamenco::is_flamenco_worker);
+                    let mode_ops = self.selection_supports_mode();
+                    ui.add_enabled_ui(mode_ops, |ui| {
+                        if ui
+                            .button("Start")
+                            .on_hover_text("Start selected workers for current mode")
+                            .clicked()
+                        {
+                            self.run_selected_batch(BatchOp::Start);
+                        }
+                        if ui
+                            .button("Stop")
+                            .on_hover_text("Stop selected workers for current mode")
+                            .clicked()
+                        {
+                            self.run_selected_batch(BatchOp::Stop);
+                        }
+                        if ui
+                            .button("Attach")
+                            .on_hover_text(
+                                "Open interactive SSH log sessions for selected workers (current mode)",
+                            )
+                            .clicked()
+                        {
+                            self.run_selected_batch(BatchOp::Attach);
+                        }
+                    });
+                    let flamenco_ops = self.selection_has_flamenco();
                     ui.add_enabled_ui(flamenco_ops, |ui| {
                         if ui
                             .button("Deploy binaries")
-                            .on_hover_text("Copy Flamenco exe + tools from install root to remote cwd")
+                            .on_hover_text(
+                                "Copy Flamenco exe + tools from install root to selected remotes",
+                            )
                             .clicked()
                         {
-                            self.deploy_flamenco_binaries_active();
+                            self.run_selected_batch(BatchOp::DeployBinaries);
                         }
                         if ui
                             .button("Deploy YAML")
-                            .on_hover_text("Write flamenco-worker.yaml (manager URL + task_types)")
+                            .on_hover_text(
+                                "Write flamenco-worker.yaml on selected remotes (manager URL + task_types)",
+                            )
                             .clicked()
                         {
-                            self.deploy_flamenco_yaml_active();
+                            self.run_selected_batch(BatchOp::DeployYaml);
                         }
                         if ui
                             .button("Revive")
-                            .on_hover_text("Force-stop, redeploy YAML, and start Flamenco worker")
+                            .on_hover_text(
+                                "Force-stop, redeploy YAML, and start Flamenco on selected workers",
+                            )
                             .clicked()
                         {
-                            self.revive_flamenco_active();
+                            self.run_selected_batch(BatchOp::Revive);
                         }
                     });
                 });
