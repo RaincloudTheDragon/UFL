@@ -40,6 +40,9 @@ pub struct ConfigRoot {
     /// Last toolbar operation mode; restored on next launch.
     #[serde(default)]
     pub operation_mode: OperationMode,
+    /// When true, progress / chatter lines are kept in the Ctrl+J session log.
+    #[serde(default)]
+    pub verbose: bool,
 }
 
 impl Default for ConfigRoot {
@@ -48,6 +51,7 @@ impl Default for ConfigRoot {
             workers: Vec::new(),
             global_settings: GlobalSettings::default(),
             operation_mode: OperationMode::Flamenco,
+            verbose: false,
         }
     }
 }
@@ -353,6 +357,7 @@ mod tests {
                 ..GlobalSettings::default()
             },
             operation_mode: OperationMode::Flamenco,
+            verbose: false,
         };
         save_to_dir(&prefs, &dir).expect("save");
         let loaded = load_from_path(&dir.join("prefs.json"));

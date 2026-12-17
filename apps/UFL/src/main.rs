@@ -46,6 +46,108 @@ fn log_stderr(kind: &str, msg: &str) {
     let _ = std::io::stderr().flush();
 }
 
+/// Heuristic for status / log coloring (mirrors GigaMux session line rules, UFL-tuned).
+fn status_looks_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("fail")
+        || lower.contains("error")
+        || lower.contains("unable")
+        || lower.contains("empty")
+        || lower.contains("does not have")
+        || lower.contains("required")
+        || lower.contains("missing")
+        || lower.contains("select a worker")
+}
+
+/// Cap in-memory session log (GigaMux parity).
+fn trim_log(lines: &mut Vec<String>) {
+    if lines.len() > 500 {
+        let drain = lines.len() - 500;
+        lines.drain(0..drain);
+    }
+}
+
+/// Standard two-overlapping-squares copy control (stroke only; no emoji glyph).
+fn copy_icon_button(ui: &mut egui::Ui) -> egui::Response {
+    let size = egui::vec2(18.0, 18.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let visuals = ui.style().interact(&response);
+    let stroke = egui::Stroke::new(1.2, visuals.fg_stroke.color);
+    let painter = ui.painter();
+    let back = egui::Rect::from_min_size(rect.min + egui::vec2(5.0, 2.5), egui::vec2(9.0, 9.0));
+    let front = egui::Rect::from_min_size(rect.min + egui::vec2(2.5, 5.5), egui::vec2(9.0, 9.0));
+    if response.hovered() || response.highlighted() {
+        painter.rect_filled(rect, 3.0, visuals.weak_bg_fill);
+    }
+    painter.rect_stroke(back, 1.0, stroke, egui::StrokeKind::Outside);
+    painter.rect_filled(front, 1.0, visuals.weak_bg_fill);
+    painter.rect_stroke(front, 1.0, stroke, egui::StrokeKind::Outside);
+    response
+}
+
+fn log_line_color(line: &str) -> egui::Color32 {
+    let lower = line.trim_start().to_ascii_lowercase();
+    if lower.contains("warn") || lower.contains("skip") {
+        egui::Color32::from_rgb(220, 180, 60)
+    } else if status_looks_error(line) {
+        egui::Color32::from_rgb(230, 90, 90)
+    } else if lower.contains("started successfully")
+        || lower.contains("stop command sent")
+        || lower.contains("deployed")
+        || lower.contains("revived")
+        || lower.contains("saved")
+        || lower.contains("added worker")
+    {
+        egui::Color32::from_rgb(90, 200, 120)
+    } else if lower.contains("starting")
+        || lower.contains("stopping")
+        || lower.contains("attaching")
+        || lower.contains("deploying")
+        || lower.contains("reviving")
+    {
+        egui::Color32::from_rgb(100, 170, 230)
+    } else {
+        egui::Color32::from_rgb(200, 200, 200)
+    }
+}
+
+/// Colored monospace galley for the log TextEdit layouter.
+fn layout_log_text(ui: &egui::Ui, text: &str, wrap_width: f32) -> std::sync::Arc<egui::Galley> {
+    use egui::text::{LayoutJob, TextFormat};
+    let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+    let mut job = LayoutJob::default();
+    let width = if wrap_width.is_finite() && wrap_width > 0.0 {
+        wrap_width
+    } else {
+        f32::INFINITY
+    };
+    job.wrap.max_width = width;
+    job.wrap.break_anywhere = width.is_finite();
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            job.append(
+                "\n",
+                0.0,
+                TextFormat {
+                    font_id: font_id.clone(),
+                    color: ui.visuals().text_color(),
+                    ..Default::default()
+                },
+            );
+        }
+        job.append(
+            line,
+            0.0,
+            TextFormat {
+                font_id: font_id.clone(),
+                color: log_line_color(line),
+                ..Default::default()
+            },
+        );
+    }
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
 fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -137,6 +239,8 @@ struct SettingsDraft {
     flamenco_manager_url: String,
     flamenco_task_types: Vec<String>,
     flamenco_task_type_input: String,
+    /// Ctrl+J session log keeps progress chatter when true.
+    verbose: bool,
 }
 
 impl SettingsDraft {
@@ -153,19 +257,20 @@ impl SettingsDraft {
             flamenco_manager_url: prefs.global_settings.flamenco_manager_url.clone(),
             flamenco_task_types: prefs.global_settings.flamenco_task_types.clone(),
             flamenco_task_type_input: String::new(),
+            verbose: prefs.verbose,
         }
     }
 
-    fn into_global_settings(self) -> GlobalSettings {
+    fn into_global_settings(&self) -> GlobalSettings {
         GlobalSettings {
             sheepit_jar_urls: lines_to_list(&self.jar_urls_edit),
-            sheep_it_username: self.sheep_it_username,
-            sheep_it_render_key: self.sheep_it_render_key,
-            flamenco_worker_path: self.flamenco_worker_path,
-            flamenco_worker_exe: self.flamenco_worker_exe,
-            flamenco_install_root: self.flamenco_install_root,
-            flamenco_manager_url: self.flamenco_manager_url,
-            flamenco_task_types: self.flamenco_task_types,
+            sheep_it_username: self.sheep_it_username.clone(),
+            sheep_it_render_key: self.sheep_it_render_key.clone(),
+            flamenco_worker_path: self.flamenco_worker_path.clone(),
+            flamenco_worker_exe: self.flamenco_worker_exe.clone(),
+            flamenco_install_root: self.flamenco_install_root.clone(),
+            flamenco_manager_url: self.flamenco_manager_url.clone(),
+            flamenco_task_types: self.flamenco_task_types.clone(),
         }
     }
 
@@ -300,7 +405,12 @@ struct UflApp {
     select_anchor: Option<usize>,
     /// Primary worker for the detail panel (last clicked).
     active: Option<usize>,
+    /// Latest status line (shown on the collapsed bottom bar).
     status: String,
+    /// Session log lines (Ctrl+J panel); capped by [`trim_log`].
+    session_log: Vec<String>,
+    /// Bottom log panel expanded (Ctrl+J / caret).
+    log_open: bool,
     /// Flamenco multiline editors for the active worker.
     drives_edit: String,
     paths_edit: String,
@@ -330,6 +440,8 @@ impl UflApp {
             select_anchor: None,
             active: None,
             status: String::new(),
+            session_log: Vec::new(),
+            log_open: false,
             drives_edit: String::new(),
             paths_edit: String::new(),
             task_type_input: String::new(),
@@ -343,24 +455,126 @@ impl UflApp {
         app
     }
 
-    /// Update the status line and mirror to stderr (errors get an ERROR: prefix).
+    /// Update the bottom status line, always append to the Ctrl+J log, and mirror to stderr.
     fn set_status(&mut self, msg: impl Into<String>) {
+        self.push_status(msg, true);
+    }
+
+    /// Like [`Self::set_status`], but the Ctrl+J log only keeps the line when `prefs.verbose`.
+    fn set_status_verbose(&mut self, msg: impl Into<String>) {
+        let keep = self.prefs.verbose;
+        self.push_status(msg, keep);
+    }
+
+    fn push_status(&mut self, msg: impl Into<String>, to_session_log: bool) {
         let msg = msg.into();
-        let lower = msg.to_ascii_lowercase();
-        let is_error = lower.contains("fail")
-            || lower.contains("error")
-            || lower.contains("unable")
-            || lower.contains("empty")
-            || lower.contains("does not have")
-            || lower.contains("required")
-            || lower.contains("missing")
-            || lower.contains("select a worker");
-        if is_error {
+        if msg.is_empty() {
+            self.status.clear();
+            return;
+        }
+        if status_looks_error(&msg) {
             log_stderr("ERROR", &msg);
-        } else if !msg.is_empty() {
+        } else {
             log_stderr("info", &msg);
         }
-        self.status = msg;
+        self.status = msg.clone();
+        if to_session_log {
+            self.session_log.push(msg);
+            trim_log(&mut self.session_log);
+        }
+    }
+
+    /// Global shortcuts (work while typing, same as GigaMux Ctrl+J).
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let (ctrl_j, ctrl_comma) = ctx.input(|i| {
+            (
+                i.modifiers.command && i.key_pressed(egui::Key::J),
+                i.modifiers.command && i.key_pressed(egui::Key::Comma),
+            )
+        });
+        if ctrl_j {
+            self.log_open = !self.log_open;
+        }
+        if ctrl_comma && self.dialog.is_none() {
+            self.open_settings();
+        }
+    }
+
+    /// Bottom status / expandable session log (GigaMux Ctrl+J panel).
+    fn ui_log_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("ufl_log_bar")
+            .exact_size(if self.log_open { 220.0 } else { 28.0 })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if self.job_busy {
+                        ui.spinner();
+                    }
+                    if self.status.is_empty() {
+                        ui.label(egui::RichText::new("Log").weak());
+                    } else {
+                        let color = log_line_color(&self.status);
+                        let mut text = egui::RichText::new(&self.status).color(color);
+                        if status_looks_error(&self.status) {
+                            text = text.strong();
+                        }
+                        ui.label(text);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let caret = if self.log_open { "v" } else { "^" };
+                        if ui
+                            .button(caret)
+                            .on_hover_text(if self.log_open {
+                                "Hide log (Ctrl+J)"
+                            } else {
+                                "Show log (Ctrl+J)"
+                            })
+                            .clicked()
+                        {
+                            self.log_open = !self.log_open;
+                        }
+                        if copy_icon_button(ui)
+                            .on_hover_text("Copy log to clipboard")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(self.session_log.join("\n"));
+                        }
+                        if ui
+                            .checkbox(&mut self.prefs.verbose, "Verbose")
+                            .on_hover_text(
+                                "Keep progress chatter in this log; outcomes and errors always log",
+                            )
+                            .changed()
+                        {
+                            self.mark_prefs_dirty();
+                        }
+                    });
+                });
+                if !self.log_open {
+                    return;
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.session_log.is_empty() {
+                            ui.label(egui::RichText::new("(no log yet)").weak());
+                        } else {
+                            let text = self.session_log.join("\n");
+                            let mut text_ref: &str = text.as_str();
+                            ui.add(
+                                egui::TextEdit::multiline(&mut text_ref)
+                                    .id_salt("ufl_session_log_text")
+                                    .desired_width(ui.available_width())
+                                    .frame(egui::Frame::NONE)
+                                    .margin(egui::Margin::ZERO)
+                                    .layouter(&mut |ui, buf, wrap_width| {
+                                        layout_log_text(ui, buf.as_str(), wrap_width)
+                                    }),
+                            );
+                        }
+                    });
+            });
     }
 
     fn open_settings(&mut self) {
@@ -374,6 +588,7 @@ impl UflApp {
     }
 
     fn apply_settings_ok(&mut self, draft: SettingsDraft) {
+        self.prefs.verbose = draft.verbose;
         self.prefs.global_settings = draft.into_global_settings();
         self.mark_prefs_dirty();
         self.autosave_prefs();
@@ -505,6 +720,12 @@ impl UflApp {
                             }
                         }
                         ui.add_space(10.0);
+                        ui.separator();
+                        ui.checkbox(&mut draft.verbose, "Verbose log (Ctrl+J)")
+                            .on_hover_text(
+                                "Keep progress chatter in the session log; outcomes and errors always log",
+                            );
+                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui.button("Cancel").clicked() {
                                 action = DialogAction::Cancel;
@@ -788,7 +1009,7 @@ impl UflApp {
         let global = self.prefs.global_settings.clone();
         let tx = self.job_tx.clone();
         self.job_busy = true;
-        self.set_status(format!("Starting {} on '{}'...", mode_name, worker.name));
+        self.set_status_verbose(format!("Starting {} on '{}'...", mode_name, worker.name));
         thread::spawn(move || {
             let ssh = SshClient::new();
             let result = worker::start_worker(&ssh, &worker, &global, kind);
@@ -833,7 +1054,7 @@ impl UflApp {
         }
         let tx = self.job_tx.clone();
         self.job_busy = true;
-        self.set_status(format!("Stopping {} on '{}'...", mode_name, worker.name));
+        self.set_status_verbose(format!("Stopping {} on '{}'...", mode_name, worker.name));
         thread::spawn(move || {
             let ssh = SshClient::new();
             let result = worker::stop_worker(&ssh, &worker, kind);
@@ -878,7 +1099,7 @@ impl UflApp {
         }
         let tx = self.job_tx.clone();
         self.job_busy = true;
-        self.set_status(format!("Attaching to {} on '{}'...", mode_name, worker.name));
+        self.set_status_verbose(format!("Attaching to {} on '{}'...", mode_name, worker.name));
         thread::spawn(move || {
             let ssh = SshClient::new();
             let result = worker::attach_worker(&ssh, &worker, kind);
@@ -926,7 +1147,7 @@ impl UflApp {
         };
         let tx = self.job_tx.clone();
         self.job_busy = true;
-        self.set_status(format!("Deploying Flamenco binaries to '{}'...", worker.name));
+        self.set_status_verbose(format!("Deploying Flamenco binaries to '{}'...", worker.name));
         thread::spawn(move || {
             let ssh = SshClient::new();
             let result = flamenco_deploy::deploy_flamenco_binaries(&ssh, &worker, &global);
@@ -949,7 +1170,7 @@ impl UflApp {
         };
         let tx = self.job_tx.clone();
         self.job_busy = true;
-        self.set_status(format!("Deploying flamenco-worker.yaml to '{}'...", worker.name));
+        self.set_status_verbose(format!("Deploying flamenco-worker.yaml to '{}'...", worker.name));
         thread::spawn(move || {
             let ssh = SshClient::new();
             let result = flamenco_deploy::deploy_flamenco_yaml(&ssh, &worker, &global);
@@ -971,7 +1192,7 @@ impl UflApp {
         };
         let tx = self.job_tx.clone();
         self.job_busy = true;
-        self.set_status(format!("Reviving Flamenco worker '{}'...", worker.name));
+        self.set_status_verbose(format!("Reviving Flamenco worker '{}'...", worker.name));
         thread::spawn(move || {
             let ssh = SshClient::new();
             let result = flamenco_deploy::revive_flamenco_worker(&ssh, &worker, &global);
@@ -1179,7 +1400,7 @@ impl UflApp {
         self.prefs.operation_mode = self.operation_mode;
         self.mark_prefs_dirty();
         self.autosave_prefs();
-        self.set_status(format!("Operation mode: {}.", self.operation_mode.display_name()));
+        self.set_status_verbose(format!("Operation mode: {}.", self.operation_mode.display_name()));
     }
 
     fn ui_worker_list(&mut self, ui: &mut egui::Ui) {
@@ -1473,6 +1694,7 @@ impl UflApp {
 impl eframe::App for UflApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_jobs(ui.ctx());
+        self.handle_shortcuts(ui.ctx());
 
         egui::Panel::top("ufl_top").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1480,7 +1702,7 @@ impl eframe::App for UflApp {
                 ui.separator();
                 if ui
                     .button("Settings")
-                    .on_hover_text("Global SheepIt / Flamenco settings")
+                    .on_hover_text("Global SheepIt / Flamenco settings (Ctrl+,)")
                     .clicked()
                 {
                     self.open_settings();
@@ -1540,13 +1762,10 @@ impl eframe::App for UflApp {
                     }
                 });
             });
-            if self.job_busy {
-                ui.spinner();
-            }
-            if !self.status.is_empty() {
-                ui.label(&self.status);
-            }
         });
+
+        // Bottom edge first so the central panel gets remaining height (GigaMux stack order).
+        self.ui_log_panel(ui);
 
         egui::Panel::left("ufl_workers")
             .default_size(260.0)
