@@ -618,6 +618,13 @@ enum DialogKind {
     WorkerEdit(WorkerEditDraft),
 }
 
+/// Important remote-job error modal (GigaMux AlertPrompt). Does not expand the log panel.
+#[derive(Debug, Clone)]
+struct AlertPrompt {
+    title: String,
+    message: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialogAction {
     Continue,
@@ -656,6 +663,8 @@ struct UflApp {
     job_rx: Receiver<JobEvent>,
     /// Settings / Add Worker modal (None when closed).
     dialog: Option<DialogKind>,
+    /// Remote job failure popup (separate so Settings is not clobbered).
+    pending_alert: Option<AlertPrompt>,
 }
 
 impl UflApp {
@@ -682,6 +691,7 @@ impl UflApp {
             job_tx,
             job_rx,
             dialog: None,
+            pending_alert: None,
         };
         app.select_first_visible();
         app
@@ -874,6 +884,57 @@ impl UflApp {
         self.autosave_prefs();
         if !self.prefs_dirty {
             self.set_status(format!("Added worker '{name}' (#{id})."));
+        }
+    }
+
+    /// Important error: session log + modal. Never auto-expands the log panel (GigaMux).
+    fn alert_error(&mut self, title: impl Into<String>, message: impl Into<String>) {
+        let title = title.into();
+        let message = message.into();
+        self.session_log.push(format!("{title}\n{message}"));
+        trim_log(&mut self.session_log);
+        log_stderr("ERROR", &format!("{title}\n{message}"));
+        self.pending_alert = Some(AlertPrompt { title, message });
+    }
+
+    /// Important-error modal (OK / Esc / Copy). Does not expand the log panel.
+    fn ui_alert_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.pending_alert.clone() else {
+            return;
+        };
+        let mut dismiss = false;
+        egui::Window::new(&prompt.title)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.set_max_width(640.0);
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        let mut text_ref: &str = prompt.message.as_str();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text_ref)
+                                .id_salt("ufl_alert_body")
+                                .desired_width(f32::INFINITY)
+                                .font(egui::TextStyle::Monospace)
+                                .frame(egui::Frame::NONE),
+                        );
+                    });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        dismiss = true;
+                    }
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(format!("{}\n{}", prompt.title, prompt.message));
+                    }
+                });
+            });
+        if dismiss || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.pending_alert = None;
         }
     }
 
@@ -1289,7 +1350,11 @@ impl UflApp {
                     self.set_status(format!("Revived Flamenco worker '{name}'."));
                 }
                 JobEvent::Failed { action, name, detail } => {
-                    self.set_status(format!("Failed to {action} '{name}': {detail}"));
+                    let title = format!("Failed to {action} '{name}'");
+                    // Status keeps a short line; full diagnostics go in the modal.
+                    let short = detail.lines().next().unwrap_or(detail.as_str());
+                    self.set_status(format!("{title}: {short}"));
+                    self.alert_error(title, detail);
                 }
                 JobEvent::BatchFinished { summary } => {
                     self.job_busy = false;
@@ -2242,6 +2307,7 @@ impl eframe::App for UflApp {
         });
 
         self.show_dialogs(ui.ctx());
+        self.ui_alert_prompt(ui.ctx());
         // Flush while not typing so mid-keystroke edits batch into one write.
         if self.prefs_dirty && !ui.ctx().egui_wants_keyboard_input() {
             self.autosave_prefs();

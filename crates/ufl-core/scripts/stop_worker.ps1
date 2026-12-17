@@ -1,4 +1,5 @@
-# Stop Flamenco/SheepIt like closing a legacy terminal tab: Ctrl+C the console group, then clean up.
+﻿# Stop like closing a legacy unified_flamenco_launcher WT tab: Ctrl+C the shared console, return fast.
+# Do not block SSH for Flamenco sign-off (legacy tab close is instantaneous from the control side).
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'SilentlyContinue'
 $WorkerType = '@@WORKER_TYPE@@'
@@ -9,7 +10,7 @@ $stateRoot = Join-Path $instanceRoot 'state'
 $commandPath = Join-Path $stateRoot 'commands.txt'
 $metaPath = Join-Path $stateRoot 'worker-info.json'
 $payloadPath = Join-Path $stateRoot 'payload.ps1'
-$launcherPath = Join-Path $stateRoot 'start-controller.ps1'
+$logPath = Join-Path (Join-Path $instanceRoot 'logs') 'worker.log'
 New-Item -ItemType Directory -Path $stateRoot -Force | Out-Null
 
 $workerPid = $null
@@ -28,7 +29,7 @@ function Stop-Tree([int]$procId) {
     Write-Output ("taskkill tree PID {0}" -f $procId)
 }
 
-# Same signal you get from closing a terminal tab attached to the worker console.
+# Same signal as closing a Windows Terminal tab attached to -NoNewWindow flamenco-worker.
 if (-not ('Ufl.ConsoleCtrl' -as [type])) {
     Add-Type -Namespace Ufl -Name ConsoleCtrl -MemberDefinition @"
 [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
@@ -53,16 +54,16 @@ function Send-CtrlC([int]$ProcessId) {
         return $false
     }
     $ok = [Ufl.ConsoleCtrl]::GenerateConsoleCtrlEvent([Ufl.ConsoleCtrl]::CTRL_C_EVENT, 0)
-    Start-Sleep -Milliseconds 200
+    Start-Sleep -Milliseconds 100
     [Ufl.ConsoleCtrl]::FreeConsole() | Out-Null
     [Ufl.ConsoleCtrl]::SetConsoleCtrlHandler([IntPtr]::Zero, $false) | Out-Null
     return [bool]$ok
 }
 
-# Prefer Ctrl+C against flamenco-worker (and the payload host that shares its console).
+# 1) Ctrl+C the shared console (legacy tab-close). Prefer metadata PIDs; fall back to flamenco-worker.
 $ctrlTargets = @()
-Get-Process -Name 'flamenco-worker' -ErrorAction SilentlyContinue | ForEach-Object { $ctrlTargets += [int]$_.Id }
 if ($workerPid) { $ctrlTargets += $workerPid }
+Get-Process -Name 'flamenco-worker' -ErrorAction SilentlyContinue | ForEach-Object { $ctrlTargets += [int]$_.Id }
 $ctrlTargets = @($ctrlTargets | Select-Object -Unique)
 foreach ($procId in $ctrlTargets) {
     if (Send-CtrlC -ProcessId $procId) {
@@ -70,49 +71,37 @@ foreach ($procId in $ctrlTargets) {
     }
 }
 
-# Let Flamenco finish sign-off (legacy tab-close path).
-$deadline = (Get-Date).AddSeconds(15)
-while ((Get-Date) -lt $deadline) {
-    if (-not (Get-Process -Name 'flamenco-worker' -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 400
-}
-
-# Ask controller to exit without restart once the worker is gone / signaled.
+# 2) Tell controller not to restart after Ctrl+C (and handle quit if it still owns the console).
 [IO.File]::WriteAllText($commandPath, 'quit', [Text.Encoding]::UTF8)
-Start-Sleep -Milliseconds 800
 
+# 3) Tear down this worker's launcher scheduled task (if any).
 $tn = 'UFL-{0}-{1}' -f $WorkerType, $WorkerName
 try { Stop-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue } catch {}
 try { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue } catch {}
 cmd /c ("schtasks /End /TN `"{0}`" >nul 2>&1" -f $tn) | Out-Null
 cmd /c ("schtasks /Delete /TN `"{0}`" /F >nul 2>&1" -f $tn) | Out-Null
 
-if ($workerPid) { Stop-Tree $workerPid }
-if ($controllerPid) { Stop-Tree $controllerPid }
+# 4) Very short grace only; do not wait for Manager sign-off on the SSH path.
+Start-Sleep -Milliseconds 500
 
-# Last resort only: same as a stuck process after tab close fails.
-Get-Process -Name 'flamenco-worker' -ErrorAction SilentlyContinue | ForEach-Object {
-    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-    Write-Output ("Force-killed leftover flamenco-worker PID {0}" -f $_.Id)
+function Test-PidAlive([int]$procId) {
+    if ($procId -le 0) { return $false }
+    return $null -ne (Get-Process -Id $procId -ErrorAction SilentlyContinue)
 }
 
-$markers = @(
-    ('\UnifiedWorkers\{0}\{1}\' -f $WorkerType, $WorkerName),
-    ('-WorkerName ''{0}''' -f $WorkerName),
-    ('-WorkerName "{0}"' -f $WorkerName),
-    'start-controller.ps1',
-    'start-controller.vbs',
-    $payloadPath,
-    $launcherPath
-)
-Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-    Where-Object {
-        $cl = $_.CommandLine
-        ($_.Name -eq 'pwsh.exe' -or $_.Name -eq 'powershell.exe' -or $_.Name -eq 'cmd.exe' -or $_.Name -eq 'wscript.exe') -and
-        $cl -and
-        ($markers | Where-Object { $cl -like ('*{0}*' -f $_) } | Select-Object -First 1)
-    } |
-    ForEach-Object { Stop-Tree ([int]$_.ProcessId) }
+$stillWorker = Test-PidAlive $workerPid
+$stillCtrl = Test-PidAlive $controllerPid
+$stillFlamenco = $null -ne (Get-Process -Name 'flamenco-worker' -ErrorAction SilentlyContinue | Select-Object -First 1)
+
+# 5) Last resort: metadata PIDs only (no full CIM process sweep).
+if ($stillWorker) { Stop-Tree $workerPid }
+if ($stillCtrl) { Stop-Tree $controllerPid }
+if ($stillFlamenco -and -not $workerPid) {
+    # No metadata PID; force leftover flamenco-worker as last resort (same as stuck tab).
+    Get-Process -Name 'flamenco-worker' -ErrorAction SilentlyContinue | ForEach-Object {
+        Stop-Tree ([int]$_.Id)
+    }
+}
 
 [IO.File]::WriteAllText($commandPath, '', [Text.Encoding]::UTF8)
 
@@ -124,7 +113,7 @@ $stopped = [ordered]@{
     ControllerPid = $null
     Restarts      = 0
     LastExitCode  = 0
-    LogPath       = (Join-Path (Join-Path $instanceRoot 'logs') 'worker.log')
+    LogPath       = $logPath
     CommandPath   = $commandPath
     PayloadPath   = $payloadPath
     UpdatedAtUtc  = (Get-Date).ToUniversalTime().ToString('o')

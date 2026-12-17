@@ -1,6 +1,6 @@
-# Start remote_worker_controller; payload.b64 must already exist at PAYLOAD_B64_PATH.
+﻿# Start remote_worker_controller; payload.b64 must already exist at PAYLOAD_B64_PATH.
 # No backtick line-continuations; they break after SSH stdin temp-file write.
-# No .cmd action; that spawns a blank console; use a hidden Interactive scheduled task.
+# No .cmd action; that spawns a blank console. Use schtasks /IT → wscript → VBS Run style 0.
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 $workerName = '@@WORKER_NAME@@'
@@ -98,18 +98,75 @@ function Test-InteractiveConsole {
     }
 }
 
-function Start-ViaScheduledTask {
-    # Interactive task runs wscript (GUI subsystem) which starts pwsh with Run style 0; no WT/cmd spawn.
-    $tn = 'UFL-{0}-{1}' -f $workerType, $workerName
-    Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+function Write-EnsureLog([string]$Message) {
+    # Bootstrap lines prove ensure ran even when the controller never opens the log.
+    $line = '[{0}] ensure: {1}' -f (Get-Date).ToString('o'), $Message
+    try { Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8 } catch {}
+    Write-Output $Message
+}
 
+function Get-MetaStatus {
+    if (-not (Test-Path -LiteralPath $metaPath)) { return $null }
+    try { return (Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Wait-ForControllerProgress {
+    param([int]$Seconds = 8)
+    # initializing = VBS/pwsh reached controller; running = payload host up.
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        $m = Get-MetaStatus
+        if ($null -ne $m) {
+            if ($m.Status -eq 'error') {
+                throw ("Controller reported error: {0}" -f $m.ErrorMessage)
+            }
+            if ($m.Status -eq 'running' -and $m.ControllerPid) {
+                return 'running'
+            }
+            if ($m.Status -eq 'initializing' -and $m.ControllerPid) {
+                return 'initializing'
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    return 'timeout'
+}
+
+function Get-TaskDiag([string]$TaskName) {
+    try {
+        $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction Stop
+        return ('LastTaskResult={0}; LastRunTime={1}; State={2}' -f $info.LastTaskResult, $info.LastRunTime, (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue).State)
+    } catch {
+        return 'task info unavailable'
+    }
+}
+
+function Invoke-Schtasks {
+    param([Parameter(Mandatory)][string[]]$ArgumentList)
+    # Array args avoid cmd /c quote mangling on /TR paths with spaces.
+    $outFile = Join-Path $env:TEMP ('ufl-schtasks-' + [guid]::NewGuid().ToString() + '.txt')
+    $errFile = Join-Path $env:TEMP ('ufl-schtasks-err-' + [guid]::NewGuid().ToString() + '.txt')
+    $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\schtasks.exe') -ArgumentList $ArgumentList -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    $text = ''
+    try { $text = ((Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue) + (Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)).Trim() } catch {}
+    Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    return [pscustomobject]@{ ExitCode = [int]$p.ExitCode; Output = $text }
+}
+
+function Start-ViaScheduledTask {
+    # schtasks /IT injects into the logged-on console (mapped drives). The PowerShell task cmdlets from SSH Session 0 often queue but never run; that left meta stuck at launching.
+    # /TR is wscript (GUI) → VBS Run style 0 → no blank console; VBS exits immediately so /Run does not hang.
+    $tn = 'UFL-{0}-{1}' -f $workerType, $workerName
     $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
-    $action = New-ScheduledTaskAction -Execute $wscript -Argument ('//B //Nologo "{0}"' -f $vbsPath) -WorkingDirectory $dataRoot
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -Hidden
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $tn -Action $action -Settings $settings -Principal $principal -Force | Out-Null
-    Start-ScheduledTask -TaskName $tn
-    Write-Output ("Controller launched via hidden Interactive wscript task {0}." -f $tn)
+    # One /TR argv: quoted exe + args; spaces in the vbs path are fine.
+    $tr = '"{0}" //B //Nologo "{1}"' -f $wscript, $vbsPath
+    [void](Invoke-Schtasks -ArgumentList @('/Delete', '/TN', $tn, '/F'))
+    $create = Invoke-Schtasks -ArgumentList @('/Create', '/TN', $tn, '/TR', $tr, '/SC', 'ONCE', '/ST', '23:59', '/RL', 'LIMITED', '/IT', '/F')
+    if ($create.ExitCode -ne 0) { throw ("schtasks /Create failed: {0}" -f $create.Output) }
+    $run = Invoke-Schtasks -ArgumentList @('/Run', '/TN', $tn)
+    if ($run.ExitCode -ne 0) { throw ("schtasks /Run failed: {0}" -f $run.Output) }
+    Write-EnsureLog ("Controller launched via schtasks /IT wscript task {0}." -f $tn)
+    return $tn
 }
 
 function Start-ViaWmi {
@@ -121,37 +178,42 @@ function Start-ViaWmi {
     if ($null -eq $created -or [int]$created.ReturnValue -ne 0) {
         throw ("Win32_Process.Create failed (ReturnValue={0})" -f $created.ReturnValue)
     }
-    Write-Output ("Controller launched via Win32_Process.Create (PID {0}, Session 0 fallback)." -f $created.ProcessId)
+    Write-EnsureLog ("Controller launched via Win32_Process.Create (PID {0}, Session 0 fallback)." -f $created.ProcessId)
 }
 
-Write-Output ("Attempting to start controller with: {0}" -f $psExe)
+Write-EnsureLog ("Attempting to start controller with: {0}" -f $psExe)
+$taskName = $null
 try {
+    $progress = 'timeout'
     if (Test-InteractiveConsole) {
-        Start-ViaScheduledTask
-    } else {
-        Write-Output 'No active console session; using Session 0 WMI spawn.'
-        Start-ViaWmi
-    }
-    Start-Sleep -Milliseconds 800
-    $deadline = (Get-Date).AddSeconds(8)
-    while ((Get-Date) -lt $deadline) {
-        if (Test-Path -LiteralPath $metaPath) {
-            try {
-                $m = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
-                if ($m.Status -eq 'running' -and $m.ControllerPid) {
-                    Write-Output ("Worker {0} started under controller (PID: {1})." -f $workerName, $m.ControllerPid)
-                    return
-                }
-                if ($m.Status -eq 'error') {
-                    throw ("Controller reported error: {0}" -f $m.ErrorMessage)
-                }
-            } catch {
-                if ($_.Exception.Message -like 'Controller reported error:*') { throw }
-            }
+        $taskName = Start-ViaScheduledTask
+        Start-Sleep -Milliseconds 500
+        $progress = Wait-ForControllerProgress -Seconds 6
+        if ($progress -eq 'timeout') {
+            $diag = Get-TaskDiag $taskName
+            Write-EnsureLog ("schtasks /IT did not advance metadata ({0}); falling back to WMI." -f $diag)
+            Start-ViaWmi
+            $progress = Wait-ForControllerProgress -Seconds 8
         }
-        Start-Sleep -Milliseconds 250
+    } else {
+        Write-EnsureLog 'No active console session; using Session 0 WMI spawn.'
+        Start-ViaWmi
+        $progress = Wait-ForControllerProgress -Seconds 8
     }
-    Write-Output ("Worker {0} start issued (controller metadata not running yet)." -f $workerName)
+
+    if ($progress -eq 'running') {
+        $m = Get-MetaStatus
+        Write-EnsureLog ("Worker {0} started under controller (PID: {1})." -f $workerName, $m.ControllerPid)
+        return
+    }
+    if ($progress -eq 'initializing') {
+        $m = Get-MetaStatus
+        Write-EnsureLog ("Worker {0} controller initializing (PID: {1})." -f $workerName, $m.ControllerPid)
+        return
+    }
+
+    $diag = if ($taskName) { Get-TaskDiag $taskName } else { 'no scheduled task' }
+    throw ("Controller never left launching ({0})." -f $diag)
 } catch {
     $errorMeta = [pscustomobject]@{
         WorkerName = $workerName; WorkerType = $workerType; Status = 'error'

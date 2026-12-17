@@ -431,7 +431,7 @@ fn status_is_running(status: Option<&WorkerStatus>) -> bool {
         .unwrap_or(false)
 }
 
-/// Stop remote worker by writing `quit` to `commands.txt` (Avalonia `StopWorkerAsync`).
+/// Stop remote worker like closing a legacy launcher tab: Ctrl+C shared console + quit (no long wait).
 pub fn stop_worker(
     ssh: &SshClient,
     worker: &WorkerConfig,
@@ -463,12 +463,16 @@ mod tests {
 
     #[test]
     fn ensure_breaks_away_from_ssh_job() {
-        assert!(START_ENSURE_PS1.contains("Register-ScheduledTask"));
+        // schtasks /IT lands in the console session; Register-ScheduledTask from SSH often never runs.
+        assert!(START_ENSURE_PS1.contains("schtasks /Create"));
+        assert!(START_ENSURE_PS1.contains("/IT"));
         assert!(START_ENSURE_PS1.contains("wscript.exe"));
         assert!(START_ENSURE_PS1.contains("start-controller.vbs"));
         assert!(START_ENSURE_PS1.contains("Win32_Process"));
         assert!(START_ENSURE_PS1.contains("Invoke-CimMethod"));
+        assert!(START_ENSURE_PS1.contains("falling back to WMI"));
         assert!(!START_ENSURE_PS1.contains("run-controller.cmd"));
+        assert!(!START_ENSURE_PS1.contains("Register-ScheduledTask"));
     }
 
     #[test]
