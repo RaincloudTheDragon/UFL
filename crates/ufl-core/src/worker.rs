@@ -203,15 +203,15 @@ fn deploy_controller_if_needed(ssh: &SshClient, worker: &WorkerConfig) -> Result
         .find(|l| !l.is_empty())
         .unwrap_or("MISSING");
     if line.parse::<usize>().ok() == Some(expected) {
-        eprintln!(
-            "[UFL] [{}] start: controller up-to-date ({expected} bytes)",
-            worker.name
+        crate::log::worker(
+            &worker.name,
+            format!("start: controller up-to-date ({expected} bytes)"),
         );
         return Ok(());
     }
-    eprintln!(
-        "[UFL] [{}] start: deploying controller ({line} -> {expected} bytes)",
-        worker.name
+    crate::log::worker(
+        &worker.name,
+        format!("start: deploying controller ({line} -> {expected} bytes)"),
     );
     deploy_controller(ssh, worker)
 }
@@ -312,7 +312,7 @@ pub fn start_worker(
 ) -> Result<(), WorkerError> {
     ensure_worker_ready(worker, kind)?;
     // Redeploy controller only when missing/size differs (legacy start is one SSH; avoid extra SCP).
-    eprintln!("[UFL] [{}] start: ensuring controller", worker.name);
+    crate::log::worker(&worker.name, "start: ensuring controller");
     deploy_controller_if_needed(ssh, worker)?;
 
     let payload_script = build_mode_payload(worker, global, kind)?;
@@ -332,7 +332,7 @@ pub fn start_worker(
     let payload_b64_str = payload_b64_path.to_string_lossy().replace('/', "\\");
 
     // One SSH: write payload.b64 + ensure/start controller (legacy is a single remote invocation).
-    eprintln!("[UFL] [{}] start: payload + ensure", worker.name);
+    crate::log::worker(&worker.name, "start: payload + ensure");
     let ensure_body = ps_templates::fill(
         START_ENSURE_PS1,
         &[
@@ -342,7 +342,7 @@ pub fn start_worker(
         ],
     );
     // Separate SSH calls: combining payload + ensure mangled PS quoting; also keeps progress clear.
-    eprintln!("[UFL] [{}] start: writing payload.b64", worker.name);
+    crate::log::worker(&worker.name, "start: writing payload.b64");
     let write_payload = format!(
         "$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; \
          $dir = Split-Path -Parent '{path}'; \
@@ -356,27 +356,26 @@ pub fn start_worker(
         return Err(WorkerError::Payload(format!("write payload.b64: {e}")));
     }
 
-    eprintln!("[UFL] [{}] start: ensure/launch", worker.name);
+    crate::log::worker(&worker.name, "start: ensure/launch");
     let ensure_output = match ssh.execute_remote_script(worker, &ensure_body, false) {
         Ok(o) => {
-            eprintln!(
-                "[UFL] [{}] start: ensure done: {}",
-                worker.name,
-                o.lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .last()
-                    .unwrap_or("(ok)")
+            crate::log::worker(
+                &worker.name,
+                format!(
+                    "start: ensure done: {}",
+                    o.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .last()
+                        .unwrap_or("(ok)")
+                ),
             );
             o
         }
         Err(e) => format!("EnsureScript execution error: {e}"),
     };
 
-    eprintln!(
-        "[UFL] [{}] start: waiting for running status",
-        worker.name
-    );
+    crate::log::worker(&worker.name, "start: waiting for running status");
     thread::sleep(Duration::from_millis(500));
 
     let mut status: Option<WorkerStatus> = None;
@@ -387,10 +386,9 @@ pub fn start_worker(
             .and_then(|s| s.status.as_deref())
             .unwrap_or("?");
         let pid = status.as_ref().and_then(|s| s.worker_pid).unwrap_or(0);
-        eprintln!(
-            "[UFL] [{}] start: poll {}/5 status={label} pid={pid}",
-            worker.name,
-            i + 1
+        crate::log::worker(
+            &worker.name,
+            format!("start: poll {}/5 status={label} pid={pid}", i + 1),
         );
         if status_is_running(status.as_ref()) {
             break;

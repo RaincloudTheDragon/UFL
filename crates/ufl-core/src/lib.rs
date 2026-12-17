@@ -2,6 +2,7 @@
 
 pub mod flamenco;
 pub mod flamenco_deploy;
+pub mod log;
 pub mod prefs;
 pub mod ps_templates;
 pub mod secret;

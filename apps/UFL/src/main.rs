@@ -2,7 +2,6 @@
 //! SheepIt / Flamenco operation mode, OpenSSH Start/Stop/Attach/Flamenco ops.
 
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -24,12 +23,11 @@ fn main() -> eframe::Result<()> {
     // Keep panics and UI errors visible in `cargo run` / debug terminals.
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        eprintln!("[UFL] PANIC: {info}");
-        let _ = std::io::stderr().flush();
+        ufl_core::log::line("PANIC", info.to_string());
         prev(info);
     }));
-    eprintln!("[UFL] starting (errors stream to stderr)");
-    let _ = std::io::stderr().flush();
+    ufl_core::log::enable_ansi();
+    ufl_core::log::plain("starting (errors stream to stderr)");
 
     let result = eframe::run_native(
         "Unified Farm Launcher",
@@ -37,16 +35,14 @@ fn main() -> eframe::Result<()> {
         Box::new(|_cc| Ok(Box::new(UflApp::new()))),
     );
     if let Err(ref e) = result {
-        eprintln!("[UFL] ERROR: eframe exited: {e}");
-        let _ = std::io::stderr().flush();
+        ufl_core::log::line("ERROR", format!("eframe exited: {e}"));
     }
     result
 }
 
-/// Write a line to stderr and flush so `cargo run` shows it immediately.
+/// Mirror status to stderr with ANSI colors (same channel as core deploy/start logs).
 fn log_stderr(kind: &str, msg: &str) {
-    eprintln!("[UFL] {kind}: {msg}");
-    let _ = std::io::stderr().flush();
+    ufl_core::log::line(kind, msg);
 }
 
 /// Heuristic for status / log coloring (mirrors GigaMux session line rules, UFL-tuned).

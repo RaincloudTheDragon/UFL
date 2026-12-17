@@ -27,7 +27,7 @@ const MAX_BASE64_DEPLOY_BYTES: u64 = 512 * 1024;
 
 /// Stderr step line tagged with the worker name (needed when batch ops run in parallel).
 fn log_w(worker: &WorkerConfig, msg: impl std::fmt::Display) {
-    eprintln!("[UFL] [{}] {}", worker.name, msg);
+    crate::log::worker(&worker.name, msg);
 }
 
 /// Join remote Windows path segments with backslashes.
