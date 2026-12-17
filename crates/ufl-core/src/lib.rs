@@ -19,9 +19,9 @@ pub use flamenco_deploy::{
 };
 pub use prefs::{
     app_root, default_flamenco_task_types, ensure_logs_dir, lines_to_list, list_local_network_drive_maps,
-    list_to_lines, load, load_from_path, logs_dir, next_worker_id, prefs_dir, save, save_to_dir,
-    ConfigRoot, FlamencoConfig, GlobalSettings, NetworkDriveMap, OperationMode, Prefs,
-    SheepItConfig, SshConfig, WorkerConfig, WorkerTypeConfig,
+    list_to_lines, load, load_from_path, logs_dir, next_worker_id, prefs_dir, renumber_worker_ids,
+    save, save_to_dir, ConfigRoot, FlamencoConfig, GlobalSettings, NetworkDriveMap, OperationMode,
+    Prefs, SheepItConfig, SshConfig, WorkerConfig, WorkerTypeConfig,
 };
 pub use sheepit::{
     build_payload as build_sheepit_payload, ensure_sheepit, is_sheepit_worker, sheepit_workers,

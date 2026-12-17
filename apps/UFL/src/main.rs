@@ -11,8 +11,8 @@ use ufl_core::flamenco::{self, DEFAULT_FLAMENCO_REMOTE_DIR, TASK_TYPE_PRESETS};
 use ufl_core::flamenco_deploy;
 use ufl_core::prefs::{
     self, default_flamenco_task_types, lines_to_list, list_local_network_drive_maps, list_to_lines,
-    next_worker_id, FlamencoConfig, GlobalSettings, NetworkDriveMap, OperationMode, Prefs,
-    SheepItConfig, SshConfig, WorkerConfig, WorkerTypeConfig,
+    next_worker_id, renumber_worker_ids, FlamencoConfig, GlobalSettings, NetworkDriveMap,
+    OperationMode, Prefs, SheepItConfig, SshConfig, WorkerConfig, WorkerTypeConfig,
 };
 use ufl_core::sheepit;
 use ufl_core::ssh::SshClient;
@@ -240,6 +240,8 @@ struct SettingsDraft {
     flamenco_manager_url: String,
     flamenco_task_types: Vec<String>,
     flamenco_task_type_input: String,
+    /// Index into `flamenco_task_types` for Del / context Delete.
+    selected_task_type: Option<usize>,
     network_drive_maps: Vec<NetworkDriveMap>,
     map_drive_input: String,
     map_unc_input: String,
@@ -267,6 +269,7 @@ impl SettingsDraft {
             flamenco_manager_url: prefs.global_settings.flamenco_manager_url.clone(),
             flamenco_task_types: prefs.global_settings.flamenco_task_types.clone(),
             flamenco_task_type_input: String::new(),
+            selected_task_type: None,
             network_drive_maps: prefs.global_settings.network_drive_maps.clone(),
             map_drive_input: String::new(),
             map_unc_input: String::new(),
@@ -298,8 +301,26 @@ impl SettingsDraft {
     fn toggle_task_type(&mut self, ty: &str) {
         if let Some(i) = self.flamenco_task_types.iter().position(|t| t == ty) {
             self.flamenco_task_types.remove(i);
+            self.selected_task_type = None;
         } else {
             self.flamenco_task_types.push(ty.to_string());
+            self.selected_task_type = Some(self.flamenco_task_types.len() - 1);
+        }
+    }
+
+    /// Remove the selected global task type (chip selection / Del / context menu).
+    fn remove_selected_task_type(&mut self) -> bool {
+        let Some(i) = self.selected_task_type.take() else {
+            return false;
+        };
+        if i < self.flamenco_task_types.len() {
+            self.flamenco_task_types.remove(i);
+            if !self.flamenco_task_types.is_empty() {
+                self.selected_task_type = Some(i.min(self.flamenco_task_types.len() - 1));
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -520,10 +541,12 @@ impl UflApp {
 
     /// Global shortcuts (work while typing, same as GigaMux Ctrl+J).
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let (ctrl_j, ctrl_comma) = ctx.input(|i| {
+        let (ctrl_j, ctrl_comma, alt_up, alt_down) = ctx.input(|i| {
             (
                 i.modifiers.command && i.key_pressed(egui::Key::J),
                 i.modifiers.command && i.key_pressed(egui::Key::Comma),
+                i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp),
+                i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown),
             )
         });
         if ctrl_j {
@@ -531,6 +554,14 @@ impl UflApp {
         }
         if ctrl_comma && self.dialog.is_none() {
             self.open_settings();
+        }
+        // Alt+↑/↓ reorder the active worker (same as list ↑/↓ buttons / context menu).
+        if self.dialog.is_none() && !ctx.egui_wants_keyboard_input() {
+            if alt_up {
+                self.move_active_worker(-1);
+            } else if alt_down {
+                self.move_active_worker(1);
+            }
         }
     }
 
@@ -634,9 +665,10 @@ impl UflApp {
     fn apply_worker_edit_ok(&mut self, draft: WorkerEditDraft) {
         let worker = draft.to_worker_config();
         let name = worker.name.clone();
-        let id = worker.id;
         self.prefs.workers.push(worker);
+        renumber_worker_ids(&mut self.prefs.workers);
         let idx = self.prefs.workers.len() - 1;
+        let id = self.prefs.workers[idx].id;
         // Select without apply_editor_to_active so stale inline buffers do not overwrite the draft.
         self.selected.clear();
         self.selected.insert(idx);
@@ -738,18 +770,38 @@ impl UflApp {
                                             && !draft.flamenco_task_types.iter().any(|x| x == &t)
                                         {
                                             draft.flamenco_task_types.push(t);
+                                            draft.selected_task_type =
+                                                Some(draft.flamenco_task_types.len() - 1);
                                             draft.flamenco_task_type_input.clear();
                                         }
                                     }
                                     if ui.button("Reset defaults").clicked() {
                                         draft.flamenco_task_types = default_flamenco_task_types();
+                                        draft.selected_task_type = None;
                                     }
                                 });
                                 if !draft.flamenco_task_types.is_empty() {
-                                    ui.label(format!(
-                                        "Selected: {}",
-                                        draft.flamenco_task_types.join(", ")
-                                    ));
+                                    ui.label("Selected (Del / right-click Delete to remove):");
+                                    let mut remove_idx: Option<usize> = None;
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (i, ty) in draft.flamenco_task_types.iter().enumerate() {
+                                            let selected = draft.selected_task_type == Some(i);
+                                            let response = ui.selectable_label(selected, ty);
+                                            if response.clicked() {
+                                                draft.selected_task_type = Some(i);
+                                            }
+                                            response.context_menu(|ui| {
+                                                if ui.button("Delete").clicked() {
+                                                    remove_idx = Some(i);
+                                                    ui.close();
+                                                }
+                                            });
+                                        }
+                                    });
+                                    if let Some(i) = remove_idx {
+                                        draft.selected_task_type = Some(i);
+                                        draft.remove_selected_task_type();
+                                    }
                                 }
                                 ui.add_space(10.0);
                                 ui.separator();
@@ -863,6 +915,14 @@ impl UflApp {
                             }
                         });
                     });
+                // Del removes the selected global task-type chip (not workers behind the modal).
+                let wants_text = ctx.egui_wants_keyboard_input();
+                if !wants_text
+                    && ctx.input(|i| i.key_pressed(egui::Key::Delete))
+                    && draft.selected_task_type.is_some()
+                {
+                    draft.remove_selected_task_type();
+                }
                 if modal.should_close() && action == DialogAction::Continue {
                     action = DialogAction::Cancel;
                 }
@@ -1397,6 +1457,7 @@ impl UflApp {
                 self.prefs.workers.remove(idx);
             }
         }
+        renumber_worker_ids(&mut self.prefs.workers);
         self.selected.clear();
         self.select_anchor = None;
         self.active = None;
@@ -1411,6 +1472,34 @@ impl UflApp {
         if !self.prefs.workers.is_empty() {
             self.select_first_visible();
         }
+    }
+
+    /// Swap the active worker with its neighbor (`delta` = -1 up / +1 down), then renumber ids.
+    fn move_active_worker(&mut self, delta: isize) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let len = self.prefs.workers.len();
+        if len < 2 {
+            return;
+        }
+        let Some(new_idx) = idx.checked_add_signed(delta).filter(|&i| i < len) else {
+            return;
+        };
+        self.apply_editor_to_active();
+        self.prefs.workers.swap(idx, new_idx);
+        renumber_worker_ids(&mut self.prefs.workers);
+        self.selected.clear();
+        self.selected.insert(new_idx);
+        self.select_anchor = Some(new_idx);
+        self.active = Some(new_idx);
+        self.sync_editor_from_active();
+        self.mark_prefs_dirty();
+        self.autosave_prefs();
+        self.set_status_verbose(format!(
+            "Moved worker to #{}.",
+            self.prefs.workers[new_idx].id
+        ));
     }
 
     fn mark_prefs_dirty(&mut self) {
@@ -1453,13 +1542,37 @@ impl UflApp {
 
     fn ui_worker_list(&mut self, ui: &mut egui::Ui) {
         ui.heading("Workers");
-        if ui.button("Add worker").clicked() {
-            self.open_add_worker();
-        }
+        let can_move_up = self.active.map(|i| i > 0).unwrap_or(false);
+        let can_move_down = self
+            .active
+            .map(|i| i + 1 < self.prefs.workers.len())
+            .unwrap_or(false);
+        let mut toolbar_move: Option<isize> = None;
+        ui.horizontal(|ui| {
+            if ui.button("Add worker").clicked() {
+                self.open_add_worker();
+            }
+            if ui
+                .add_enabled(can_move_up, egui::Button::new("↑"))
+                .on_hover_text("Move selected worker up (Alt+↑)")
+                .clicked()
+            {
+                toolbar_move = Some(-1);
+            }
+            if ui
+                .add_enabled(can_move_down, egui::Button::new("↓"))
+                .on_hover_text("Move selected worker down (Alt+↓)")
+                .clicked()
+            {
+                toolbar_move = Some(1);
+            }
+        });
         ui.label(
-            egui::RichText::new("Ctrl/Cmd+click toggle, Shift+click range, Del remove.")
-                .small()
-                .weak(),
+            egui::RichText::new(
+                "Ctrl/Cmd+click toggle, Shift+click range, Del remove. ↑/↓ or Alt+arrows to reorder.",
+            )
+            .small()
+            .weak(),
         );
 
         ui.add_space(6.0);
@@ -1467,6 +1580,7 @@ impl UflApp {
         let mut clicked: Option<(usize, egui::Modifiers)> = None;
         let mut secondary: Option<usize> = None;
         let mut context_delete = false;
+        let mut context_move: Option<isize> = None;
 
         egui::ScrollArea::vertical()
             .id_salt("worker_list")
@@ -1476,7 +1590,8 @@ impl UflApp {
                     ui.label("No workers yet.");
                     return;
                 }
-                for idx in visible {
+                let last = visible.len().saturating_sub(1);
+                for (vis_i, idx) in visible.into_iter().enumerate() {
                     let w = &self.prefs.workers[idx];
                     let mut caps = Vec::new();
                     if sheepit::is_sheepit_worker(w) {
@@ -1505,6 +1620,21 @@ impl UflApp {
                         secondary = Some(idx);
                     }
                     response.context_menu(|ui| {
+                        if ui
+                            .add_enabled(vis_i > 0, egui::Button::new("Move up"))
+                            .clicked()
+                        {
+                            context_move = Some(-1);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(vis_i < last, egui::Button::new("Move down"))
+                            .clicked()
+                        {
+                            context_move = Some(1);
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui.button("Delete").clicked() {
                             context_delete = true;
                             ui.close();
@@ -1527,14 +1657,22 @@ impl UflApp {
             self.handle_worker_click(idx, modifiers);
         }
 
+        if let Some(delta) = toolbar_move.or(context_move) {
+            self.move_active_worker(delta);
+        }
+
         if context_delete {
             self.delete_selected_workers();
         }
 
-        // Delete key: remove selection when not typing in a text field.
+        // Delete key: remove selection when not typing and no modal is open.
         let wants_text = ui.ctx().egui_wants_keyboard_input();
         let del_pressed = ui.input(|i| i.key_pressed(egui::Key::Delete));
-        if del_pressed && !wants_text && !self.selected.is_empty() {
+        if del_pressed
+            && !wants_text
+            && self.dialog.is_none()
+            && !self.selected.is_empty()
+        {
             self.delete_selected_workers();
         }
     }

@@ -216,9 +216,16 @@ impl Default for GlobalSettings {
     }
 }
 
-/// Next unused positive worker id.
+/// Next unused positive worker id (contiguous 1..=N after [`renumber_worker_ids`]).
 pub fn next_worker_id(workers: &[WorkerConfig]) -> i32 {
-    workers.iter().map(|w| w.id).max().unwrap_or(0).saturating_add(1)
+    (workers.len() as i32).saturating_add(1)
+}
+
+/// Assign `id = 1..=N` in list order so display numbers stay contiguous after delete/reorder.
+pub fn renumber_worker_ids(workers: &mut [WorkerConfig]) {
+    for (i, w) in workers.iter_mut().enumerate() {
+        w.id = (i + 1) as i32;
+    }
 }
 
 /// List letter↔UNC maps currently active on this control PC (Windows only).
