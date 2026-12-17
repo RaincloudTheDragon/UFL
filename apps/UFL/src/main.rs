@@ -3,7 +3,9 @@
 
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 
 use eframe::egui;
@@ -251,6 +253,105 @@ impl BatchOp {
             self,
             Self::DeployBinaries | Self::DeployYaml | Self::Revive
         )
+    }
+}
+
+/// Run one remote op for a single worker. Returns `(event, success)`.
+fn execute_batch_op(
+    op: BatchOp,
+    worker: &WorkerConfig,
+    global: &GlobalSettings,
+    kind: WorkerKind,
+    mode_name: &str,
+) -> (JobEvent, bool) {
+    let ssh = SshClient::new();
+    let name = worker.name.clone();
+    match op {
+        BatchOp::Start => match worker::start_worker(&ssh, worker, global, kind) {
+            Ok(()) => (
+                JobEvent::StartOk {
+                    name,
+                    mode: mode_name.to_string(),
+                },
+                true,
+            ),
+            Err(e) => (
+                JobEvent::Failed {
+                    action: "start".into(),
+                    name,
+                    detail: e.to_string(),
+                },
+                false,
+            ),
+        },
+        BatchOp::Stop => match worker::stop_worker(&ssh, worker, kind) {
+            Ok(()) => (
+                JobEvent::StopOk {
+                    name,
+                    mode: mode_name.to_string(),
+                },
+                true,
+            ),
+            Err(e) => (
+                JobEvent::Failed {
+                    action: "stop".into(),
+                    name,
+                    detail: e.to_string(),
+                },
+                false,
+            ),
+        },
+        BatchOp::Attach => match worker::attach_worker(&ssh, worker, kind) {
+            Ok(()) => (
+                JobEvent::AttachOk {
+                    name,
+                    mode: mode_name.to_string(),
+                },
+                true,
+            ),
+            Err(e) => (
+                JobEvent::Failed {
+                    action: "attach".into(),
+                    name,
+                    detail: e.to_string(),
+                },
+                false,
+            ),
+        },
+        BatchOp::DeployBinaries => match flamenco_deploy::deploy_flamenco_binaries(&ssh, worker, global)
+        {
+            Ok(detail) => (JobEvent::DeployBinariesOk { name, detail }, true),
+            Err(e) => (
+                JobEvent::Failed {
+                    action: "deploy binaries to".into(),
+                    name,
+                    detail: e.to_string(),
+                },
+                false,
+            ),
+        },
+        BatchOp::DeployYaml => match flamenco_deploy::deploy_flamenco_yaml(&ssh, worker, global) {
+            Ok(()) => (JobEvent::DeployYamlOk { name }, true),
+            Err(e) => (
+                JobEvent::Failed {
+                    action: "deploy YAML to".into(),
+                    name,
+                    detail: e.to_string(),
+                },
+                false,
+            ),
+        },
+        BatchOp::Revive => match flamenco_deploy::revive_flamenco_worker(&ssh, worker, global) {
+            Ok(()) => (JobEvent::ReviveOk { name }, true),
+            Err(e) => (
+                JobEvent::Failed {
+                    action: "revive".into(),
+                    name,
+                    detail: e.to_string(),
+                },
+                false,
+            ),
+        },
     }
 }
 
@@ -1286,126 +1387,41 @@ impl UflApp {
         };
         self.set_status_verbose(progress);
 
-        thread::spawn(move || {
-            let ssh = SshClient::new();
-            let mut ok = 0usize;
-            let mut fail = 0usize;
-            for worker in workers {
-                let name = worker.name.clone();
-                let ev = match op {
-                    BatchOp::Start => match worker::start_worker(&ssh, &worker, &global, kind) {
-                        Ok(()) => {
-                            ok += 1;
-                            JobEvent::StartOk {
-                                name,
-                                mode: mode_name.clone(),
-                            }
-                        }
-                        Err(e) => {
-                            fail += 1;
-                            JobEvent::Failed {
-                                action: "start".into(),
-                                name,
-                                detail: e.to_string(),
-                            }
-                        }
-                    },
-                    BatchOp::Stop => match worker::stop_worker(&ssh, &worker, kind) {
-                        Ok(()) => {
-                            ok += 1;
-                            JobEvent::StopOk {
-                                name,
-                                mode: mode_name.clone(),
-                            }
-                        }
-                        Err(e) => {
-                            fail += 1;
-                            JobEvent::Failed {
-                                action: "stop".into(),
-                                name,
-                                detail: e.to_string(),
-                            }
-                        }
-                    },
-                    BatchOp::Attach => match worker::attach_worker(&ssh, &worker, kind) {
-                        Ok(()) => {
-                            ok += 1;
-                            JobEvent::AttachOk {
-                                name,
-                                mode: mode_name.clone(),
-                            }
-                        }
-                        Err(e) => {
-                            fail += 1;
-                            JobEvent::Failed {
-                                action: "attach".into(),
-                                name,
-                                detail: e.to_string(),
-                            }
-                        }
-                    },
-                    BatchOp::DeployBinaries => {
-                        match flamenco_deploy::deploy_flamenco_binaries(&ssh, &worker, &global) {
-                            Ok(detail) => {
-                                ok += 1;
-                                JobEvent::DeployBinariesOk { name, detail }
-                            }
-                            Err(e) => {
-                                fail += 1;
-                                JobEvent::Failed {
-                                    action: "deploy binaries to".into(),
-                                    name,
-                                    detail: e.to_string(),
-                                }
-                            }
-                        }
-                    }
-                    BatchOp::DeployYaml => {
-                        match flamenco_deploy::deploy_flamenco_yaml(&ssh, &worker, &global) {
-                            Ok(()) => {
-                                ok += 1;
-                                JobEvent::DeployYamlOk { name }
-                            }
-                            Err(e) => {
-                                fail += 1;
-                                JobEvent::Failed {
-                                    action: "deploy YAML to".into(),
-                                    name,
-                                    detail: e.to_string(),
-                                }
-                            }
-                        }
-                    }
-                    BatchOp::Revive => {
-                        match flamenco_deploy::revive_flamenco_worker(&ssh, &worker, &global) {
-                            Ok(()) => {
-                                ok += 1;
-                                JobEvent::ReviveOk { name }
-                            }
-                            Err(e) => {
-                                fail += 1;
-                                JobEvent::Failed {
-                                    action: "revive".into(),
-                                    name,
-                                    detail: e.to_string(),
-                                }
-                            }
-                        }
-                    }
-                };
+        // One OS thread per worker so remotes run concurrently (SSH/SCP is the bottleneck).
+        let remaining = Arc::new(AtomicUsize::new(count));
+        let ok_count = Arc::new(AtomicUsize::new(0));
+        let fail_count = Arc::new(AtomicUsize::new(0));
+        for worker in workers {
+            let tx = tx.clone();
+            let global = global.clone();
+            let mode_name = mode_name.clone();
+            let remaining = Arc::clone(&remaining);
+            let ok_count = Arc::clone(&ok_count);
+            let fail_count = Arc::clone(&fail_count);
+            thread::spawn(move || {
+                let (ev, success) = execute_batch_op(op, &worker, &global, kind, &mode_name);
+                if success {
+                    ok_count.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    fail_count.fetch_add(1, Ordering::Relaxed);
+                }
                 let _ = tx.send(ev);
-            }
-
-            let summary = if count > 1 {
-                Some(format!(
-                    "{} finished: {ok} ok, {fail} failed ({count} workers).",
-                    op.done_verb()
-                ))
-            } else {
-                None
-            };
-            let _ = tx.send(JobEvent::BatchFinished { summary });
-        });
+                // Last finishing worker emits the batch summary and clears busy on the UI thread.
+                if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let ok = ok_count.load(Ordering::Relaxed);
+                    let fail = fail_count.load(Ordering::Relaxed);
+                    let summary = if count > 1 {
+                        Some(format!(
+                            "{} finished: {ok} ok, {fail} failed ({count} workers).",
+                            op.done_verb()
+                        ))
+                    } else {
+                        None
+                    };
+                    let _ = tx.send(JobEvent::BatchFinished { summary });
+                }
+            });
+        }
     }
 
     /// Shared worker pool indices (no SheepIt/Flamenco list filter).

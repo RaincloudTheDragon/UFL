@@ -25,6 +25,11 @@ const MOVE_REMOTE_FILE_PS1: &str = include_str!("../scripts/move_remote_file.ps1
 /// Base64-in-script is only sane for small files (YAML); large exes blow up `powershell -Command -`.
 const MAX_BASE64_DEPLOY_BYTES: u64 = 512 * 1024;
 
+/// Stderr step line tagged with the worker name (needed when batch ops run in parallel).
+fn log_w(worker: &WorkerConfig, msg: impl std::fmt::Display) {
+    eprintln!("[UFL] [{}] {}", worker.name, msg);
+}
+
 /// Join remote Windows path segments with backslashes.
 fn join_remote(base: &str, rel: &str) -> String {
     let base = base.trim_end_matches(['\\', '/']);
@@ -58,7 +63,12 @@ fn expand_remote_dir(
 fn ensure_remote_dir(ssh: &SshClient, worker: &WorkerConfig, dir: &str) -> Result<(), WorkerError> {
     let script = ps_templates::fill(ENSURE_REMOTE_DIR_PS1, &[("REMOTE_DIR", dir)]);
     let out = ssh.execute_remote_script(worker, &script, false)?;
-    eprintln!("[UFL] {}", out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("ensure dir"));
+    let line = out
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("ensure dir");
+    log_w(worker, line);
     Ok(())
 }
 
@@ -70,7 +80,12 @@ fn move_remote_file(
 ) -> Result<(), WorkerError> {
     let script = ps_templates::fill(MOVE_REMOTE_FILE_PS1, &[("SRC", src), ("DST", dst)]);
     let out = ssh.execute_remote_script(worker, &script, false)?;
-    eprintln!("[UFL] {}", out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("moved"));
+    let line = out
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("moved");
+    log_w(worker, line);
     Ok(())
 }
 
@@ -136,11 +151,14 @@ fn deploy_one_file(
             if remote_file_size(ssh, worker, remote_path)? == Some(expected) {
                 return Ok(expected);
             }
-            eprintln!(
-                "[UFL] WARN: SCP ok but size mismatch/missing for {remote_path} (expected {expected})"
+            log_w(
+                worker,
+                format!(
+                    "WARN: SCP ok but size mismatch/missing for {remote_path} (expected {expected})"
+                ),
             );
         }
-        Err(e) => eprintln!("[UFL] WARN: direct SCP failed for {remote_path}: {e}"),
+        Err(e) => log_w(worker, format!("WARN: direct SCP failed for {remote_path}: {e}")),
     }
 
     // 2) SCP into Local\Temp (usually exists), then Move-Item into place.
@@ -167,11 +185,12 @@ fn deploy_one_file(
             if remote_file_size(ssh, worker, remote_path)? == Some(expected) {
                 return Ok(expected);
             }
-            eprintln!(
-                "[UFL] WARN: temp SCP+move did not yield expected size for {remote_path}"
+            log_w(
+                worker,
+                format!("WARN: temp SCP+move did not yield expected size for {remote_path}"),
             );
         }
-        Err(e) => eprintln!("[UFL] WARN: temp SCP failed for {temp_remote}: {e}"),
+        Err(e) => log_w(worker, format!("WARN: temp SCP failed for {temp_remote}: {e}")),
     }
 
     // 3) Base64 only for small payloads (YAML). Large exes cannot ride in a -Command - script.
@@ -180,7 +199,10 @@ fn deploy_one_file(
             "failed to deploy {remote_path} ({expected} bytes): SCP failed and file is too large for Base64 fallback"
         )));
     }
-    eprintln!("[UFL] WARN: falling back to Base64 write for {remote_path} ({expected} bytes)");
+    log_w(
+        worker,
+        format!("WARN: falling back to Base64 write for {remote_path} ({expected} bytes)"),
+    );
     let data =
         fs::read(local).map_err(|e| WorkerError::Payload(format!("read {}: {e}", local.display())))?;
     write_remote_bytes(ssh, worker, remote_path, &data)?;
@@ -237,6 +259,7 @@ fn tool_relevant_for_remote(file_name: &str, os: RemoteOs) -> bool {
 }
 
 fn collect_tools_files(
+    worker: &WorkerConfig,
     tools_dir: &Path,
     os: RemoteOs,
 ) -> Result<Vec<(PathBuf, String)>, WorkerError> {
@@ -245,6 +268,7 @@ fn collect_tools_files(
         return Ok(out);
     }
     fn walk(
+        worker: &WorkerConfig,
         dir: &Path,
         prefix: &str,
         os: RemoteOs,
@@ -261,10 +285,13 @@ fn collect_tools_files(
                 format!("{prefix}\\{name}")
             };
             if path.is_dir() {
-                walk(&path, &rel, os, out)?;
+                walk(worker, &path, &rel, os, out)?;
             } else if path.is_file() {
                 if !tool_relevant_for_remote(&name, os) {
-                    eprintln!("[UFL] skip tool (not for {} remote): {rel}", os.as_str());
+                    log_w(
+                        worker,
+                        format!("skip tool (not for {} remote): {rel}", os.as_str()),
+                    );
                     continue;
                 }
                 out.push((path, format!("tools\\{rel}")));
@@ -272,7 +299,7 @@ fn collect_tools_files(
         }
         Ok(())
     }
-    walk(tools_dir, "", os, &mut out)?;
+    walk(worker, tools_dir, "", os, &mut out)?;
     Ok(out)
 }
 
@@ -300,23 +327,24 @@ pub fn deploy_flamenco_binaries(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| DEFAULT_WORKER_EXE.to_string());
 
+    log_w(worker, format!("deploy binaries → {remote_dir}"));
     ensure_remote_dir(ssh, worker, &remote_dir)?;
     let remote_exe = join_remote(&remote_dir, &exe_name);
-    eprintln!("[UFL] deploy: {remote_exe}");
+    log_w(worker, format!("deploy: {remote_exe}"));
     let exe_bytes = deploy_one_file(ssh, worker, &local_exe, &remote_exe)?;
 
     let remote_os = ssh.remote_os(worker)?;
-    eprintln!("[UFL] remote OS: {}", remote_os.as_str());
+    log_w(worker, format!("remote OS: {}", remote_os.as_str()));
     let tools_dir = Path::new(global.flamenco_install_root.trim()).join("tools");
     let mut tools_count = 0u32;
     let mut tools_bytes = 0u64;
-    for (local, rel) in collect_tools_files(&tools_dir, remote_os)? {
+    for (local, rel) in collect_tools_files(worker, &tools_dir, remote_os)? {
         let remote = join_remote(&remote_dir, &rel);
         // Ensure parent exists (nested tools).
         if let Some(parent) = Path::new(&remote).parent() {
             ensure_remote_dir(ssh, worker, &parent.to_string_lossy())?;
         }
-        eprintln!("[UFL] deploy: {remote}");
+        log_w(worker, format!("deploy: {remote}"));
         tools_bytes += deploy_one_file(ssh, worker, &local, &remote)?;
         tools_count += 1;
     }
@@ -338,6 +366,7 @@ pub fn deploy_flamenco_yaml(
     let remote_dir = expand_remote_dir(ssh, worker, &resolved.worker_path)?;
     ensure_remote_dir(ssh, worker, &remote_dir)?;
     let remote_yaml = join_remote(&remote_dir, "flamenco-worker.yaml");
+    log_w(worker, format!("deploy YAML: {remote_yaml}"));
     write_remote_bytes(ssh, worker, &remote_yaml, yaml.as_bytes())?;
     Ok(())
 }
@@ -350,12 +379,16 @@ pub fn revive_flamenco_worker(
 ) -> Result<(), WorkerError> {
     worker::ensure_worker_ready(worker, WorkerKind::Flamenco)?;
     let resolved = FlamencoResolved::from_prefs(worker, global)?;
+    log_w(worker, "revive: soft stop");
     // Soft stop through UnifiedWorkers controller (best-effort).
     let _ = worker::stop_worker(ssh, worker, WorkerKind::Flamenco);
     thread::sleep(Duration::from_secs(2));
+    log_w(worker, "revive: force-kill");
     force_kill_flamenco(ssh, worker, &resolved.worker_exe)?;
     thread::sleep(Duration::from_secs(1));
+    log_w(worker, "revive: redeploy YAML");
     deploy_flamenco_yaml(ssh, worker, global)?;
+    log_w(worker, "revive: start");
     worker::start_worker(ssh, worker, global, WorkerKind::Flamenco)?;
     Ok(())
 }
