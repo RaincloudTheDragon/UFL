@@ -744,8 +744,8 @@ struct UflApp {
     active: Option<usize>,
     /// Click-drag marquee over the worker list (None when idle).
     box_select: Option<BoxSelect>,
-    /// Last frame's worker-list hit rect (Ctrl+A while hovering).
-    worker_list_rect: Option<egui::Rect>,
+    /// Last frame's left worker panel rect (Ctrl+A while hovering the pane).
+    worker_panel_rect: Option<egui::Rect>,
     /// Latest status line (shown on the collapsed bottom bar).
     status: String,
     /// Session log lines (Ctrl+J panel); capped by [`trim_log`].
@@ -782,7 +782,7 @@ impl UflApp {
             select_anchor: None,
             active: None,
             box_select: None,
-            worker_list_rect: None,
+            worker_panel_rect: None,
             status: String::new(),
             session_log: Vec::new(),
             log_open: false,
@@ -850,9 +850,9 @@ impl UflApp {
         if ctrl_comma && self.dialog.is_none() {
             self.open_settings();
         }
-        // Ctrl+A while hovering the worker list selects every worker (GigaMux pane select-all).
+        // Ctrl+A while hovering the left worker panel selects every worker (GigaMux pane select-all).
         if ctrl_a {
-            if let Some(rect) = self.worker_list_rect {
+            if let Some(rect) = self.worker_panel_rect {
                 if ctx
                     .pointer_latest_pos()
                     .is_some_and(|p| rect.contains(p))
@@ -1943,7 +1943,7 @@ impl UflApp {
         }
     }
 
-    /// Select every visible worker (Ctrl+A while hovering the list).
+    /// Select every visible worker (Ctrl+A while hovering the left worker panel).
     fn select_all_workers(&mut self) {
         self.apply_editor_to_active();
         let visible = self.visible_indices();
@@ -2095,7 +2095,6 @@ impl UflApp {
                 let fill = ui.available_size().max(egui::vec2(1.0, 24.0));
                 let blank = ui.allocate_response(fill, egui::Sense::click_and_drag());
                 let list_rect = ui.min_rect().union(blank.rect);
-                self.worker_list_rect = Some(list_rect);
 
                 let (pressed, down, released, additive, pointer) = ui.ctx().input(|i| {
                     (
@@ -2551,6 +2550,8 @@ impl eframe::App for UflApp {
             .default_size(260.0)
             .show(ui, |ui| {
                 self.ui_worker_list(ui);
+                // Whole left pane (heading/toolbar/list), not only the scroll rows.
+                self.worker_panel_rect = Some(ui.max_rect());
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
