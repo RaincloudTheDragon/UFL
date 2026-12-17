@@ -215,8 +215,8 @@ const GPU_PRESETS: &[&str] = &["OPTIX_0", "CUDA_0", "OPENCL_0"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
-    SheepIt,
     Flamenco,
+    SheepIt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,7 +256,7 @@ struct SettingsDraft {
 impl SettingsDraft {
     fn from_prefs(prefs: &Prefs) -> Self {
         Self {
-            tab: SettingsTab::SheepIt,
+            tab: SettingsTab::Flamenco,
             sheep_it_username: prefs.global_settings.sheep_it_username.clone(),
             sheep_it_render_key: prefs.global_settings.sheep_it_render_key.clone(),
             render_key_visible: false,
@@ -661,8 +661,8 @@ impl UflApp {
                         ui.set_min_width(420.0);
                         ui.heading("Global Settings");
                         ui.horizontal(|ui| {
-                            ui.selectable_value(&mut draft.tab, SettingsTab::SheepIt, "SheepIt");
                             ui.selectable_value(&mut draft.tab, SettingsTab::Flamenco, "Flamenco");
+                            ui.selectable_value(&mut draft.tab, SettingsTab::SheepIt, "SheepIt");
                         });
                         ui.separator();
                         match draft.tab {
