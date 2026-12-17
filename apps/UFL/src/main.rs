@@ -10,9 +10,9 @@ use eframe::egui;
 use ufl_core::flamenco::{self, DEFAULT_FLAMENCO_REMOTE_DIR, TASK_TYPE_PRESETS};
 use ufl_core::flamenco_deploy;
 use ufl_core::prefs::{
-    self, default_flamenco_task_types, lines_to_list, list_to_lines, next_worker_id, FlamencoConfig,
-    GlobalSettings, NetworkDriveMap, OperationMode, Prefs, SheepItConfig, SshConfig, WorkerConfig,
-    WorkerTypeConfig,
+    self, default_flamenco_task_types, lines_to_list, list_local_network_drive_maps, list_to_lines,
+    next_worker_id, FlamencoConfig, GlobalSettings, NetworkDriveMap, OperationMode, Prefs,
+    SheepItConfig, SshConfig, WorkerConfig, WorkerTypeConfig,
 };
 use ufl_core::sheepit;
 use ufl_core::ssh::SshClient;
@@ -244,6 +244,8 @@ struct SettingsDraft {
     map_drive_input: String,
     map_unc_input: String,
     selected_map: Option<usize>,
+    /// Status from "Import from this PC" (cleared on next successful import or add).
+    map_import_status: String,
     network_share_username: String,
     network_share_password: String,
     share_password_visible: bool,
@@ -269,6 +271,7 @@ impl SettingsDraft {
             map_drive_input: String::new(),
             map_unc_input: String::new(),
             selected_map: None,
+            map_import_status: String::new(),
             network_share_username: prefs.global_settings.network_share_username.clone(),
             network_share_password: prefs.global_settings.network_share_password.clone(),
             share_password_visible: false,
@@ -310,6 +313,26 @@ impl SettingsDraft {
         self.network_drive_maps.push(NetworkDriveMap { drive, unc });
         self.map_drive_input.clear();
         self.map_unc_input.clear();
+        self.map_import_status.clear();
+    }
+
+    /// Replace the map list with letter↔UNC pairs from this PC's current session.
+    fn import_local_drive_maps(&mut self) {
+        match list_local_network_drive_maps() {
+            Ok(maps) => {
+                let n = maps.len();
+                self.network_drive_maps = maps;
+                self.selected_map = None;
+                self.map_import_status = if n == 0 {
+                    "No mapped network drives found on this PC.".into()
+                } else {
+                    format!("Imported {n} map(s) from this PC.")
+                };
+            }
+            Err(e) => {
+                self.map_import_status = format!("Import failed: {e}");
+            }
+        }
     }
 }
 
@@ -767,7 +790,7 @@ impl UflApp {
                                     );
                                     ui.add(
                                         egui::TextEdit::singleline(&mut draft.map_unc_input)
-                                            .desired_width(240.0)
+                                            .desired_width(200.0)
                                             .hint_text(r"\\server\share"),
                                     );
                                     if ui.button("Add map").clicked() {
@@ -780,7 +803,23 @@ impl UflApp {
                                             }
                                         }
                                     }
+                                    if ui
+                                        .button("Import from this PC")
+                                        .on_hover_text(
+                                            "Replace list with currently mapped letter drives on this Windows session",
+                                        )
+                                        .clicked()
+                                    {
+                                        draft.import_local_drive_maps();
+                                    }
                                 });
+                                if !draft.map_import_status.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(&draft.map_import_status)
+                                            .small()
+                                            .weak(),
+                                    );
+                                }
                                 ui.add_space(6.0);
                                 ui.label("Share username (empty = interactive session user):");
                                 ui.text_edit_singleline(&mut draft.network_share_username);

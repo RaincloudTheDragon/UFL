@@ -221,6 +221,110 @@ pub fn next_worker_id(workers: &[WorkerConfig]) -> i32 {
     workers.iter().map(|w| w.id).max().unwrap_or(0).saturating_add(1)
 }
 
+/// List letter↔UNC maps currently active on this control PC (Windows only).
+///
+/// Uses `Win32_MappedLogicalDisk` so cloud/redirected providers that expose a UNC are included.
+/// Non-Windows hosts return an error (letter drives are a Windows Flamenco concern).
+pub fn list_local_network_drive_maps() -> Result<Vec<NetworkDriveMap>, String> {
+    #[cfg(not(windows))]
+    {
+        return Err("Importing drive maps is only available on Windows.".into());
+    }
+    #[cfg(windows)]
+    {
+        list_local_network_drive_maps_windows()
+    }
+}
+
+#[cfg(windows)]
+fn list_local_network_drive_maps_windows() -> Result<Vec<NetworkDriveMap>, String> {
+    use std::process::Command;
+
+    #[derive(Deserialize)]
+    struct MappedDisk {
+        #[serde(rename = "DeviceID")]
+        device_id: String,
+        #[serde(rename = "ProviderName")]
+        provider_name: String,
+    }
+
+    // Force a JSON array even for 0/1 results (ConvertTo-Json alone returns an object for one row).
+    const PS: &str = concat!(
+        "$m = @(Get-CimInstance Win32_MappedLogicalDisk | Where-Object { $_.ProviderName }); ",
+        "ConvertTo-Json -Compress -InputObject @($m | Select-Object DeviceID, ProviderName)"
+    );
+    let output = Command::new("powershell")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            PS,
+        ])
+        .output()
+        .map_err(|e| format!("run powershell for mapped drives: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "listing mapped drives failed (exit {}): {}",
+            output.status.code().unwrap_or(-1),
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json = stdout.trim();
+    if json.is_empty() || json == "null" {
+        return Ok(Vec::new());
+    }
+    let disks: Vec<MappedDisk> =
+        serde_json::from_str(json).map_err(|e| format!("parse mapped drives JSON: {e}: {json}"))?;
+    let mut maps = Vec::new();
+    for disk in disks {
+        let drive = normalize_local_drive_letter(&disk.device_id);
+        let unc = disk.provider_name.trim();
+        if drive.is_empty() || unc.is_empty() {
+            continue;
+        }
+        maps.push(NetworkDriveMap {
+            drive,
+            unc: unc.to_string(),
+        });
+    }
+    maps.sort_by(|a, b| a.drive.cmp(&b.drive));
+    maps.dedup_by(|a, b| a.drive == b.drive);
+    Ok(maps)
+}
+
+#[cfg(windows)]
+fn normalize_local_drive_letter(raw: &str) -> String {
+    let s = raw.trim().trim_end_matches(['\\', '/']);
+    let letters: String = s.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    if letters.len() != 1 {
+        return String::new();
+    }
+    format!("{}:", letters.chars().next().unwrap().to_ascii_uppercase())
+}
+
+#[cfg(all(test, windows))]
+mod mapped_drive_tests {
+    use super::list_local_network_drive_maps;
+
+    #[test]
+    fn list_local_maps_succeeds() {
+        let maps = list_local_network_drive_maps().expect("list mapped drives");
+        for m in &maps {
+            assert!(m.drive.ends_with(':'), "drive={}", m.drive);
+            assert!(
+                m.unc.starts_with('\\') || m.unc.starts_with("//"),
+                "unc={}",
+                m.unc
+            );
+        }
+    }
+}
+
 /// Parse a multiline editor buffer into trimmed non-empty entries.
 pub fn lines_to_list(text: &str) -> Vec<String> {
     text.lines()
