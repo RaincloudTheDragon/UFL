@@ -264,6 +264,8 @@ impl SshClient {
         args.push(format!(
             "powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand {encoded}"
         ));
+        // Editors sometimes save scripts with a UTF-8 BOM; strip so remote `& $p` stays valid.
+        let script = script.strip_prefix('\u{feff}').unwrap_or(script);
         run_capture(ssh_exe(), &args, Some(script), interactive)
     }
 

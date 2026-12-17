@@ -254,10 +254,8 @@ try {{
         exit 1
     }}
     Write-UflLog ("Starting {exe} in $workerPath")
-    # flamenco-worker (Go) exits immediately with code 0 if it has no stdio; redirect to files.
-    $outLog = Join-Path $workerPath 'flamenco-worker.stdout.log'
-    $errLog = Join-Path $workerPath 'flamenco-worker.stderr.log'
-    $workerProcess = Start-Process -FilePath $exePath -WorkingDirectory $workerPath -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -Wait
+    # Legacy launcher uses -NoNewWindow so the worker shares the host console. Closing that console (terminal tab X) delivers Ctrl+C and Flamenco signs off cleanly at the Manager. Hidden +stdio-redirect had no console, so taskkill left the Manager in error.
+    $workerProcess = Start-Process -FilePath $exePath -WorkingDirectory $workerPath -NoNewWindow -PassThru -Wait
     $exitCode = $workerProcess.ExitCode
     Write-UflLog ("Flamenco worker exited with code $exitCode")
     exit $exitCode

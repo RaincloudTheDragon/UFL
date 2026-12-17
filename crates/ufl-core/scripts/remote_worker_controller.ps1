@@ -12,6 +12,7 @@ param(
 [string]$DataRoot = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'UnifiedWorkers'),
 
     # 0 = restart forever (legacy Flamenco launcher Ctrl+C / crash loop).
+    # v2: quit uses taskkill /T (payload ignores stdin while -Wait).
     [int]$MaxRestarts = 0,
 
     [int]$RestartDelaySeconds = 10
@@ -271,17 +272,48 @@ try {
                         if (-not $trimmed) { continue }
                         Write-ControllerLog "Received command '$trimmed'"
                         if ($trimmed -ieq 'quit') {
-                            # Payload is blocked on Start-Process -Wait and ignores stdin; kill the tree.
+                            # Payload ignores stdin while -Wait; Ctrl+C the shared console like closing a legacy tab.
                             $quitRequested = $true
-                            Write-ControllerLog "Quit command issued. Killing worker process tree (no restart)."
-                            $killPid = $workerProcess.Id
-                            try {
-                                cmd /c "taskkill /PID $killPid /T /F" | Out-Null
-                            } catch {
-                                Write-ControllerLog "taskkill failed: $($_.Exception.Message)"
+                            Write-ControllerLog "Quit command issued. Sending Ctrl+C (no restart)."
+                            if (-not ('Ufl.ConsoleCtrl' -as [type])) {
+                                Add-Type -Namespace Ufl -Name ConsoleCtrl -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
+public static extern bool AttachConsole(uint dwProcessId);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
+public static extern bool FreeConsole();
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
+public static extern bool GenerateConsoleCtrlEvent(uint dwCtrlEvent, uint dwProcessGroupId);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
+public static extern bool SetConsoleCtrlHandler(System.IntPtr handler, bool add);
+public const uint CTRL_C_EVENT = 0;
+"@
                             }
-                            Get-Process -Name 'flamenco-worker' -ErrorAction SilentlyContinue |
-                                Stop-Process -Force -ErrorAction SilentlyContinue
+                            $targets = @($workerProcess.Id)
+                            Get-Process -Name 'flamenco-worker' -ErrorAction SilentlyContinue | ForEach-Object { $targets += $_.Id }
+                            foreach ($procId in ($targets | Select-Object -Unique)) {
+                                try {
+                                    # Ignore Ctrl+C in the controller before attaching, or we abort ourselves.
+                                    [Ufl.ConsoleCtrl]::SetConsoleCtrlHandler([IntPtr]::Zero, $true) | Out-Null
+                                    [Ufl.ConsoleCtrl]::FreeConsole() | Out-Null
+                                    if ([Ufl.ConsoleCtrl]::AttachConsole([uint32]$procId)) {
+                                        [Ufl.ConsoleCtrl]::GenerateConsoleCtrlEvent([Ufl.ConsoleCtrl]::CTRL_C_EVENT, 0) | Out-Null
+                                        Start-Sleep -Milliseconds 200
+                                        [Ufl.ConsoleCtrl]::FreeConsole() | Out-Null
+                                    }
+                                    [Ufl.ConsoleCtrl]::SetConsoleCtrlHandler([IntPtr]::Zero, $false) | Out-Null
+                                } catch {
+                                    Write-ControllerLog "Ctrl+C to PID $procId failed: $($_.Exception.Message)"
+                                }
+                            }
+                            # Give Flamenco time to sign off; only then force the payload host.
+                            $waitUntil = (Get-Date).AddSeconds(12)
+                            while ((Get-Date) -lt $waitUntil -and -not $workerProcess.HasExited) {
+                                Start-Sleep -Milliseconds 400
+                            }
+                            if (-not $workerProcess.HasExited) {
+                                Write-ControllerLog "Payload still running after Ctrl+C; taskkill /T as last resort."
+                                try { cmd /c "taskkill /PID $($workerProcess.Id) /T /F" | Out-Null } catch {}
+                            }
                             continue
                         }
                         try {

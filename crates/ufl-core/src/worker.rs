@@ -161,6 +161,7 @@ fn scp_helper_script(
     ssh.execute_remote_script(worker, &ensure, false)?;
 
     let local = staging_temp_file(remote_name);
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
     fs::write(&local, contents)
         .map_err(|e| WorkerError::Payload(format!("stage {remote_name}: {e}")))?;
     let remote_path = format!(
@@ -334,19 +335,23 @@ pub fn start_worker(
             ("PAYLOAD_B64_PATH", &payload_b64_str),
         ],
     );
-    let combined = format!(
+    // Separate SSH calls: combining payload + ensure mangled PS quoting; also keeps progress clear.
+    eprintln!("[UFL] start: writing payload.b64 on '{}'", worker.name);
+    let write_payload = format!(
         "$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; \
          $dir = Split-Path -Parent '{path}'; \
          New-Item -ItemType Directory -Path $dir -Force | Out-Null; \
          [IO.File]::WriteAllText('{path}', '{b64}', [Text.Encoding]::UTF8); \
-         Write-Output 'payload.b64 ready'; \
-         {ensure}",
+         Write-Output 'payload.b64 ready'",
         path = payload_b64_str.replace('\'', "''"),
         b64 = payload_base64.replace('\'', "''"),
-        ensure = ensure_body,
     );
+    if let Err(e) = ssh.execute_remote_script(worker, &write_payload, false) {
+        return Err(WorkerError::Payload(format!("write payload.b64: {e}")));
+    }
 
-    let ensure_output = match ssh.execute_remote_script(worker, &combined, false) {
+    eprintln!("[UFL] start: ensure/launch on '{}'", worker.name);
+    let ensure_output = match ssh.execute_remote_script(worker, &ensure_body, false) {
         Ok(o) => {
             eprintln!(
                 "[UFL] start: ensure done: {}",
@@ -446,9 +451,12 @@ mod tests {
 
     #[test]
     fn ensure_breaks_away_from_ssh_job() {
-        assert!(START_ENSURE_PS1.contains("schtasks"));
+        assert!(START_ENSURE_PS1.contains("Register-ScheduledTask"));
+        assert!(START_ENSURE_PS1.contains("wscript.exe"));
+        assert!(START_ENSURE_PS1.contains("start-controller.vbs"));
         assert!(START_ENSURE_PS1.contains("Win32_Process"));
         assert!(START_ENSURE_PS1.contains("Invoke-CimMethod"));
+        assert!(!START_ENSURE_PS1.contains("run-controller.cmd"));
     }
 
     #[test]

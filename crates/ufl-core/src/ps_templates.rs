@@ -5,7 +5,11 @@
 
 /// Fill every `@@NAME@@` placeholder. Unknown tokens are left unchanged.
 pub fn fill(template: &str, pairs: &[(&str, &str)]) -> String {
-    let mut out = template.to_string();
+    // Drop a leading UTF-8 BOM if an editor saved one into `include_str!` sources.
+    let mut out = template
+        .strip_prefix('\u{feff}')
+        .unwrap_or(template)
+        .to_string();
     for (key, value) in pairs {
         let needle = format!("@@{key}@@");
         out = out.replace(&needle, value);
