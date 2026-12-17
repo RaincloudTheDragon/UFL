@@ -51,6 +51,8 @@ fn native_options() -> eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 720.0])
             .with_title("Unified Farm Launcher"),
+        // Default centers on the virtual desktop (all monitors); pin to primary instead.
+        centered: true,
         ..Default::default()
     }
 }
