@@ -11,7 +11,8 @@ use ufl_core::flamenco::{self, DEFAULT_FLAMENCO_REMOTE_DIR, TASK_TYPE_PRESETS};
 use ufl_core::flamenco_deploy;
 use ufl_core::prefs::{
     self, default_flamenco_task_types, lines_to_list, list_to_lines, next_worker_id, FlamencoConfig,
-    GlobalSettings, OperationMode, Prefs, SheepItConfig, SshConfig, WorkerConfig, WorkerTypeConfig,
+    GlobalSettings, NetworkDriveMap, OperationMode, Prefs, SheepItConfig, SshConfig, WorkerConfig,
+    WorkerTypeConfig,
 };
 use ufl_core::sheepit;
 use ufl_core::ssh::SshClient;
@@ -239,6 +240,13 @@ struct SettingsDraft {
     flamenco_manager_url: String,
     flamenco_task_types: Vec<String>,
     flamenco_task_type_input: String,
+    network_drive_maps: Vec<NetworkDriveMap>,
+    map_drive_input: String,
+    map_unc_input: String,
+    selected_map: Option<usize>,
+    network_share_username: String,
+    network_share_password: String,
+    share_password_visible: bool,
     /// Ctrl+J session log keeps progress chatter when true.
     verbose: bool,
 }
@@ -257,6 +265,13 @@ impl SettingsDraft {
             flamenco_manager_url: prefs.global_settings.flamenco_manager_url.clone(),
             flamenco_task_types: prefs.global_settings.flamenco_task_types.clone(),
             flamenco_task_type_input: String::new(),
+            network_drive_maps: prefs.global_settings.network_drive_maps.clone(),
+            map_drive_input: String::new(),
+            map_unc_input: String::new(),
+            selected_map: None,
+            network_share_username: prefs.global_settings.network_share_username.clone(),
+            network_share_password: prefs.global_settings.network_share_password.clone(),
+            share_password_visible: false,
             verbose: prefs.verbose,
         }
     }
@@ -271,6 +286,9 @@ impl SettingsDraft {
             flamenco_install_root: self.flamenco_install_root.clone(),
             flamenco_manager_url: self.flamenco_manager_url.clone(),
             flamenco_task_types: self.flamenco_task_types.clone(),
+            network_drive_maps: self.network_drive_maps.clone(),
+            network_share_username: self.network_share_username.clone(),
+            network_share_password: self.network_share_password.clone(),
         }
     }
 
@@ -280,6 +298,18 @@ impl SettingsDraft {
         } else {
             self.flamenco_task_types.push(ty.to_string());
         }
+    }
+
+    /// Add a drive↔UNC row from the input fields when both are non-empty.
+    fn try_add_drive_map(&mut self) {
+        let drive = self.map_drive_input.trim().to_string();
+        let unc = self.map_unc_input.trim().to_string();
+        if drive.is_empty() || unc.is_empty() {
+            return;
+        }
+        self.network_drive_maps.push(NetworkDriveMap { drive, unc });
+        self.map_drive_input.clear();
+        self.map_unc_input.clear();
     }
 }
 
@@ -300,12 +330,6 @@ struct WorkerEditDraft {
     flamenco_manager_url: String,
     task_types: Vec<String>,
     task_type_input: String,
-    network_drives: Vec<String>,
-    network_paths: Vec<String>,
-    drive_input: String,
-    path_input: String,
-    selected_drive: Option<usize>,
-    selected_path: Option<usize>,
     /// Inline validation message shown in the modal.
     error: String,
 }
@@ -329,12 +353,6 @@ impl WorkerEditDraft {
             flamenco_manager_url: String::new(),
             task_types: prefs.global_settings.flamenco_task_types.clone(),
             task_type_input: String::new(),
-            network_drives: Vec::new(),
-            network_paths: Vec::new(),
-            drive_input: String::new(),
-            path_input: String::new(),
-            selected_drive: None,
-            selected_path: None,
             error: String::new(),
         }
     }
@@ -359,8 +377,6 @@ impl WorkerEditDraft {
                 },
                 flamenco: if self.has_flamenco {
                     Some(FlamencoConfig {
-                        network_drives: self.network_drives.clone(),
-                        network_paths: self.network_paths.clone(),
                         install_dir: self.flamenco_install_dir.trim().to_string(),
                         manager_url: self.flamenco_manager_url.trim().to_string(),
                         task_types: self.task_types.clone(),
@@ -411,9 +427,6 @@ struct UflApp {
     session_log: Vec<String>,
     /// Bottom log panel expanded (Ctrl+J / caret).
     log_open: bool,
-    /// Flamenco multiline editors for the active worker.
-    drives_edit: String,
-    paths_edit: String,
     /// Custom task_type input for the active Flamenco worker.
     task_type_input: String,
     /// SheepIt GPU editor for the active worker.
@@ -442,8 +455,6 @@ impl UflApp {
             status: String::new(),
             session_log: Vec::new(),
             log_open: false,
-            drives_edit: String::new(),
-            paths_edit: String::new(),
             task_type_input: String::new(),
             gpu_edit: String::new(),
             job_busy: false,
@@ -717,6 +728,84 @@ impl UflApp {
                                         draft.flamenco_task_types.join(", ")
                                     ));
                                 }
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.label("Windows drive maps (letter for Flamenco jobs; UNC for net use):");
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Applied on Start for every Flamenco worker. Empty list leaves session maps alone.",
+                                    )
+                                    .small()
+                                    .weak(),
+                                );
+                                egui::ScrollArea::vertical()
+                                    .id_salt("settings_drive_maps")
+                                    .max_height(120.0)
+                                    .show(ui, |ui| {
+                                        if draft.network_drive_maps.is_empty() {
+                                            ui.label(egui::RichText::new("(none)").weak());
+                                        }
+                                        let mut clicked = None;
+                                        for (i, m) in draft.network_drive_maps.iter().enumerate() {
+                                            let label = format!("{}  →  {}", m.drive, m.unc);
+                                            if ui
+                                                .selectable_label(draft.selected_map == Some(i), label)
+                                                .clicked()
+                                            {
+                                                clicked = Some(i);
+                                            }
+                                        }
+                                        if let Some(i) = clicked {
+                                            draft.selected_map = Some(i);
+                                        }
+                                    });
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut draft.map_drive_input)
+                                            .desired_width(48.0)
+                                            .hint_text("F:"),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut draft.map_unc_input)
+                                            .desired_width(240.0)
+                                            .hint_text(r"\\server\share"),
+                                    );
+                                    if ui.button("Add map").clicked() {
+                                        draft.try_add_drive_map();
+                                    }
+                                    if ui.button("Remove").clicked() {
+                                        if let Some(i) = draft.selected_map.take() {
+                                            if i < draft.network_drive_maps.len() {
+                                                draft.network_drive_maps.remove(i);
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.label("Share username (empty = interactive session user):");
+                                ui.text_edit_singleline(&mut draft.network_share_username);
+                                ui.label("Share password:");
+                                ui.horizontal(|ui| {
+                                    let edit = egui::TextEdit::singleline(
+                                        &mut draft.network_share_password,
+                                    )
+                                    .password(!draft.share_password_visible)
+                                    .desired_width(280.0);
+                                    ui.add(edit);
+                                    let tip = if draft.share_password_visible {
+                                        "Hide password"
+                                    } else {
+                                        "Show password"
+                                    };
+                                    let label = if draft.share_password_visible {
+                                        "Hide"
+                                    } else {
+                                        "Show"
+                                    };
+                                    if ui.button(label).on_hover_text(tip).clicked() {
+                                        draft.share_password_visible = !draft.share_password_visible;
+                                    }
+                                });
                             }
                         }
                         ui.add_space(10.0);
@@ -837,23 +926,12 @@ impl UflApp {
                                             draft.task_types.join(", ")
                                         ));
                                     }
-                                    ui.add_space(4.0);
-                                    ui.label("Network drives:");
-                                    Self::ui_string_list(
-                                        ui,
-                                        &mut draft.network_drives,
-                                        &mut draft.drive_input,
-                                        &mut draft.selected_drive,
-                                        "drive_list",
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label("Network paths:");
-                                    Self::ui_string_list(
-                                        ui,
-                                        &mut draft.network_paths,
-                                        &mut draft.path_input,
-                                        &mut draft.selected_path,
-                                        "path_list",
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Windows drive maps and share credentials are configured in Settings.",
+                                        )
+                                        .small()
+                                        .weak(),
                                     );
                                 }
                             }
@@ -893,59 +971,6 @@ impl UflApp {
                 None => {}
             },
         }
-    }
-
-    /// Editable string list with Add / Remove (Flamenco drives/paths in Edit dialog).
-    fn ui_string_list(
-        ui: &mut egui::Ui,
-        items: &mut Vec<String>,
-        input: &mut String,
-        selected: &mut Option<usize>,
-        id_salt: &str,
-    ) {
-        egui::ScrollArea::vertical()
-            .id_salt(id_salt)
-            .max_height(100.0)
-            .show(ui, |ui| {
-                if items.is_empty() {
-                    ui.label(egui::RichText::new("(empty)").weak());
-                }
-                let mut clicked = None;
-                for (i, item) in items.iter().enumerate() {
-                    if ui
-                        .selectable_label(*selected == Some(i), item)
-                        .clicked()
-                    {
-                        clicked = Some(i);
-                    }
-                }
-                if let Some(i) = clicked {
-                    *selected = Some(i);
-                }
-            });
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(input)
-                    .desired_width(220.0)
-                    .hint_text("Add…"),
-            );
-            if ui.button("Add").clicked() {
-                let value = input.trim().to_string();
-                if !value.is_empty() {
-                    items.push(value);
-                    input.clear();
-                    *selected = Some(items.len().saturating_sub(1));
-                }
-            }
-            if ui.button("Remove").clicked() {
-                if let Some(i) = *selected {
-                    if i < items.len() {
-                        items.remove(i);
-                        *selected = None;
-                    }
-                }
-            }
-        });
     }
 
     fn poll_jobs(&mut self, ctx: &egui::Context) {
@@ -1276,8 +1301,6 @@ impl UflApp {
 
     fn sync_editor_from_active(&mut self) {
         let Some(idx) = self.active else {
-            self.drives_edit.clear();
-            self.paths_edit.clear();
             self.task_type_input.clear();
             self.gpu_edit.clear();
             return;
@@ -1287,13 +1310,6 @@ impl UflApp {
             self.selected.remove(&idx);
             return;
         };
-        if let Some(f) = worker.worker_types.flamenco.as_ref() {
-            self.drives_edit = list_to_lines(&f.network_drives);
-            self.paths_edit = list_to_lines(&f.network_paths);
-        } else {
-            self.drives_edit.clear();
-            self.paths_edit.clear();
-        }
         self.task_type_input.clear();
         if let Some(s) = worker.worker_types.sheepit.as_ref() {
             self.gpu_edit = s.gpu.clone();
@@ -1309,11 +1325,6 @@ impl UflApp {
         let Some(worker) = self.prefs.workers.get_mut(idx) else {
             return;
         };
-        if worker.worker_types.flamenco.is_some() {
-            let flamenco = flamenco::ensure_flamenco(worker);
-            flamenco.network_drives = lines_to_list(&self.drives_edit);
-            flamenco.network_paths = lines_to_list(&self.paths_edit);
-        }
         if worker.worker_types.sheepit.is_some() {
             let sheepit = sheepit::ensure_sheepit(worker);
             sheepit.gpu = self.gpu_edit.trim().to_string();
@@ -1350,8 +1361,6 @@ impl UflApp {
         self.selected.clear();
         self.select_anchor = None;
         self.active = None;
-        self.drives_edit.clear();
-        self.paths_edit.clear();
         self.task_type_input.clear();
         self.gpu_edit.clear();
         self.mark_prefs_dirty();
@@ -1622,29 +1631,13 @@ impl UflApp {
                             }
                         }
                     });
-                    ui.add_space(4.0);
-                    ui.label("Network drives (one per line, e.g. Z:):");
-                    if ui
-                        .add(
-                            egui::TextEdit::multiline(&mut self.drives_edit)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(3),
+                    ui.label(
+                        egui::RichText::new(
+                            "Windows drive maps and share credentials are configured in Settings.",
                         )
-                        .changed()
-                    {
-                        self.mark_prefs_dirty();
-                    }
-                    ui.label("Network UNC paths (one per line):");
-                    if ui
-                        .add(
-                            egui::TextEdit::multiline(&mut self.paths_edit)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(3),
-                        )
-                        .changed()
-                    {
-                        self.mark_prefs_dirty();
-                    }
+                        .small()
+                        .weak(),
+                    );
                 }
             }
             OperationMode::SheepIt => {

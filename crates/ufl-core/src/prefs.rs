@@ -120,10 +120,6 @@ pub struct SheepItConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlamencoConfig {
-    #[serde(default)]
-    pub network_drives: Vec<String>,
-    #[serde(default)]
-    pub network_paths: Vec<String>,
     /// Optional remote install/cwd override; empty uses global `flamenco_worker_path`.
     #[serde(default)]
     pub install_dir: String,
@@ -133,6 +129,18 @@ pub struct FlamencoConfig {
     /// Capability task types for `flamenco-worker.yaml` (misc, nvenc, cpu, …).
     #[serde(default)]
     pub task_types: Vec<String>,
+}
+
+/// Windows letter drive ↔ UNC share pair (Flamenco jobs need letters; `net use` needs UNC).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkDriveMap {
+    /// Drive letter including colon (e.g. `F:`).
+    #[serde(default)]
+    pub drive: String,
+    /// UNC share path (e.g. `\\server\share`).
+    #[serde(default)]
+    pub unc: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +168,15 @@ pub struct GlobalSettings {
     /// Default worker `task_types` when a worker leaves its list empty.
     #[serde(default = "default_flamenco_task_types")]
     pub flamenco_task_types: Vec<String>,
+    /// Global Windows drive maps applied by the Flamenco Start payload.
+    #[serde(default)]
+    pub network_drive_maps: Vec<NetworkDriveMap>,
+    /// Share username for `net use /user:` (empty = map as the interactive session user).
+    #[serde(default)]
+    pub network_share_username: String,
+    /// Share password for `net use` (plaintext prefs, same pattern as SheepIt render key).
+    #[serde(default)]
+    pub network_share_password: String,
 }
 
 fn default_sheepit_jar_urls() -> Vec<String> {
@@ -191,6 +208,9 @@ impl Default for GlobalSettings {
             flamenco_install_root: String::new(),
             flamenco_manager_url: String::new(),
             flamenco_task_types: default_flamenco_task_types(),
+            network_drive_maps: Vec::new(),
+            network_share_username: String::new(),
+            network_share_password: String::new(),
         }
     }
 }
@@ -340,8 +360,6 @@ mod tests {
                         gpu: "CPU".into(),
                     }),
                     flamenco: Some(FlamencoConfig {
-                        network_drives: vec!["Z:".into()],
-                        network_paths: vec![r"\\server\share".into()],
                         install_dir: String::new(),
                         manager_url: String::new(),
                         task_types: vec!["misc".into(), "cpu".into()],
@@ -354,6 +372,12 @@ mod tests {
                 flamenco_worker_path: r"C:\flamenco".into(),
                 flamenco_install_root: r"D:\FlamencoDist".into(),
                 flamenco_manager_url: "http://manager:8080/".into(),
+                network_drive_maps: vec![NetworkDriveMap {
+                    drive: "F:".into(),
+                    unc: r"\\server\share".into(),
+                }],
+                network_share_username: "shareuser".into(),
+                network_share_password: "sharepass".into(),
                 ..GlobalSettings::default()
             },
             operation_mode: OperationMode::Flamenco,

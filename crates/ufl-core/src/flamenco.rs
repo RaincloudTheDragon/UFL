@@ -1,10 +1,10 @@
 //! Flamenco worker payload generation and YAML helpers.
 //!
-//! Builds a Windows PowerShell script that clears configured `net use` mappings,
+//! Builds a Windows PowerShell script that applies global letter↔UNC `net use` maps,
 //! cds to the resolved remote install dir, and runs the worker executable.
 //! Per-worker YAML (`task_types`) is owned by UFL until Flamenco Worker API lands.
 
-use crate::prefs::{FlamencoConfig, GlobalSettings, WorkerConfig};
+use crate::prefs::{FlamencoConfig, GlobalSettings, NetworkDriveMap, WorkerConfig};
 
 /// Default worker binary name when prefs leave `flamenco_worker_exe` empty.
 pub const DEFAULT_WORKER_EXE: &str = "flamenco-worker.exe";
@@ -86,14 +86,16 @@ pub struct FlamencoResolved {
     /// Remote install/cwd on the worker host.
     pub worker_path: String,
     pub worker_exe: String,
-    pub network_drives: Vec<String>,
-    pub network_paths: Vec<String>,
+    /// Global Windows drive maps (empty = leave session maps untouched).
+    pub network_drive_maps: Vec<NetworkDriveMap>,
+    pub network_share_username: String,
+    pub network_share_password: String,
     pub manager_url: String,
     pub task_types: Vec<String>,
 }
 
 impl FlamencoResolved {
-    /// Resolve path/exe/drives/manager/types from prefs.
+    /// Resolve path/exe/maps/manager/types from prefs.
     pub fn from_prefs(
         worker: &WorkerConfig,
         global: &GlobalSettings,
@@ -113,8 +115,9 @@ impl FlamencoResolved {
         Ok(Self {
             worker_path,
             worker_exe,
-            network_drives: non_empty_lines(&flamenco.network_drives),
-            network_paths: non_empty_lines(&flamenco.network_paths),
+            network_drive_maps: resolve_drive_maps(global),
+            network_share_username: global.network_share_username.trim().to_string(),
+            network_share_password: global.network_share_password.clone(),
             manager_url,
             task_types: resolve_task_types(flamenco, global),
         })
@@ -164,6 +167,39 @@ fn resolve_task_types(flamenco: &FlamencoConfig, global: &GlobalSettings) -> Vec
     non_empty_lines(&global.flamenco_task_types)
 }
 
+/// Keep maps that have both a drive letter and a UNC path.
+fn resolve_drive_maps(global: &GlobalSettings) -> Vec<NetworkDriveMap> {
+    global
+        .network_drive_maps
+        .iter()
+        .filter_map(|m| {
+            let drive = normalize_drive_letter(&m.drive)?;
+            let unc = m.unc.trim();
+            if unc.is_empty() {
+                return None;
+            }
+            Some(NetworkDriveMap {
+                drive,
+                unc: unc.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Normalize `f` / `F:` / `F:\` → `F:`.
+fn normalize_drive_letter(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_end_matches(['\\', '/']);
+    if s.is_empty() {
+        return None;
+    }
+    let letters: String = s.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    if letters.len() != 1 {
+        return None;
+    }
+    let ch = letters.chars().next()?.to_ascii_uppercase();
+    Some(format!("{ch}:"))
+}
+
 fn non_empty_lines(items: &[String]) -> Vec<String> {
     items
         .iter()
@@ -177,18 +213,6 @@ fn ps_single_quoted(value: &str) -> String {
     // PowerShell single-quoted strings only escape ''; backslashes are literal.
     let escaped = value.replace('\'', "''");
     format!("'{escaped}'")
-}
-
-fn ps_string_array(items: &[String]) -> String {
-    if items.is_empty() {
-        return "@()".to_string();
-    }
-    let inner = items
-        .iter()
-        .map(|s| ps_single_quoted(s))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("@({inner})")
 }
 
 /// Build the remote PowerShell payload for a Flamenco worker (no network I/O).
@@ -211,8 +235,9 @@ fn ps_worker_path_expr(path: &str) -> String {
 }
 
 fn render_payload(resolved: &FlamencoResolved) -> String {
-    let drives = ps_string_array(&resolved.network_drives);
-    let paths = ps_string_array(&resolved.network_paths);
+    let maps_ps = ps_drive_maps_array(&resolved.network_drive_maps);
+    let share_user = ps_single_quoted(&resolved.network_share_username);
+    let share_pass = ps_single_quoted(&resolved.network_share_password);
     let worker_path_expr = ps_worker_path_expr(&resolved.worker_path);
     let exe = resolved.worker_exe.replace('\'', "''");
     let exe_literal = ps_single_quoted(&resolved.worker_exe);
@@ -233,16 +258,33 @@ function Write-UflLog([string]$Message) {{
 
 Write-UflLog 'Payload script starting...'
 try {{
-    $drives = {drives}
-    $networkPaths = {paths}
-    # Only clear mappings when UNC paths are configured to remap. Clearing alone (empty paths) tears down the interactive session's letter drive maps that Flamenco jobs need.
-    if ($networkPaths.Count -gt 0) {{
-        Write-UflLog 'Clearing network mappings before remap (best-effort)...'
-        foreach ($path in $networkPaths) {{ cmd /c "net use `"$path`" /delete /y" | Out-Null }}
-        foreach ($drive in $drives) {{ cmd /c "net use $drive /delete /y" | Out-Null }}
-        Write-UflLog 'Share credential remap is not implemented yet; relying on existing session maps.'
+    $driveMaps = {maps_ps}
+    $shareUser = {share_user}
+    $sharePass = {share_pass}
+    # Empty maps: leave the interactive session's letter drives alone (Flamenco jobs need them).
+    if ($driveMaps.Count -eq 0) {{
+        Write-UflLog 'Leaving existing network drive maps intact (no global drive maps configured).'
     }} else {{
-        Write-UflLog 'Leaving existing network drive maps intact (no networkPaths configured).'
+        Write-UflLog ('Applying {{0}} global drive map(s)...' -f $driveMaps.Count)
+        foreach ($map in $driveMaps) {{
+            $drive = [string]$map.Drive
+            $unc = [string]$map.Unc
+            Write-UflLog ("Mapping $drive -> $unc")
+            cmd /c "net use `"$drive`" /delete /y" | Out-Null
+            cmd /c "net use `"$unc`" /delete /y" | Out-Null
+            if ([string]::IsNullOrWhiteSpace($shareUser)) {{
+                $mapOut = cmd /c "net use `"$drive`" `"$unc`" /persistent:no" 2>&1
+                $mapCode = $LASTEXITCODE
+            }} else {{
+                $mapOut = cmd /c "net use `"$drive`" `"$unc`" /persistent:no /user:`"$shareUser`" `"$sharePass`"" 2>&1
+                $mapCode = $LASTEXITCODE
+            }}
+            if ($mapCode -ne 0) {{
+                Write-UflLog ("Error: net use failed for $drive ($mapCode): $mapOut")
+                exit 1
+            }}
+            Write-UflLog ("Mapped $drive -> $unc")
+        }}
     }}
 
     $workerPath = {worker_path_expr}
@@ -267,6 +309,25 @@ catch {{
 }}
 "#
     )
+}
+
+/// PowerShell array of `@{ Drive = 'F:'; Unc = '\\server\share' }` hashtables.
+fn ps_drive_maps_array(maps: &[NetworkDriveMap]) -> String {
+    if maps.is_empty() {
+        return "@()".to_string();
+    }
+    let inner = maps
+        .iter()
+        .map(|m| {
+            format!(
+                "@{{ Drive = {}; Unc = {} }}",
+                ps_single_quoted(&m.drive),
+                ps_single_quoted(&m.unc)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("@({inner})")
 }
 
 /// Body of per-worker `flamenco-worker.yaml` (GigaMux export parity).
@@ -320,7 +381,7 @@ pub fn flamenco_workers(workers: &[WorkerConfig]) -> Vec<&WorkerConfig> {
     workers.iter().filter(|w| is_flamenco_worker(w)).collect()
 }
 
-/// Attach an empty Flamenco block (drives/paths left for the user).
+/// Attach an empty Flamenco block (install/manager/types left for the user / globals).
 pub fn ensure_flamenco(worker: &mut WorkerConfig) -> &mut FlamencoConfig {
     if worker.worker_types.flamenco.is_none() {
         worker.worker_types.flamenco = Some(FlamencoConfig::default());
@@ -346,8 +407,6 @@ mod tests {
             worker_types: WorkerTypeConfig {
                 sheepit: None,
                 flamenco: Some(FlamencoConfig {
-                    network_drives: vec!["Z:".into(), "".into()],
-                    network_paths: vec![r"\\fileserver\share".into()],
                     install_dir: String::new(),
                     manager_url: String::new(),
                     task_types: vec!["misc".into(), "cpu".into()],
@@ -361,20 +420,38 @@ mod tests {
             flamenco_worker_path: r"C:\Flamenco".into(),
             flamenco_worker_exe: String::new(),
             flamenco_manager_url: "http://manager:8080/".into(),
+            network_drive_maps: vec![NetworkDriveMap {
+                drive: "F:".into(),
+                unc: r"\\fileserver\share".into(),
+            }],
+            network_share_username: "farm".into(),
+            network_share_password: "secret".into(),
             ..GlobalSettings::default()
         }
     }
 
     #[test]
-    fn payload_includes_drives_path_and_default_exe() {
+    fn payload_includes_drive_maps_path_and_default_exe() {
         let script = build_payload(&sample_worker(), &sample_global()).expect("payload");
-        assert!(script.contains("$drives = @('Z:')"));
+        assert!(script.contains("Drive = 'F:'"));
+        assert!(script.contains(r"\\fileserver\share") || script.contains("\\\\fileserver\\share"));
+        assert!(script.contains("/user:"));
         assert!(script.contains("flamenco-worker.exe"));
         assert!(script.contains("Set-Location"));
         assert!(script.contains(r"C:\Flamenco") || script.contains("C:\\Flamenco"));
         assert!(script.contains("Payload script starting"));
         assert!(script.contains("Write-UflLog"));
         assert!(!script.contains("192.168."));
+    }
+
+    #[test]
+    fn empty_maps_leave_session_intact() {
+        let mut global = sample_global();
+        global.network_drive_maps.clear();
+        let script = build_payload(&sample_worker(), &global).expect("payload");
+        assert!(script.contains("Leaving existing network drive maps intact"));
+        assert!(script.contains("$driveMaps = @()"));
+        assert!(!script.contains("Drive = 'F:'"));
     }
 
     #[test]
