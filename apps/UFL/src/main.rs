@@ -165,6 +165,29 @@ fn native_options() -> eframe::NativeOptions {
     }
 }
 
+/// ScrollArea for panes with TextEdits: wheel + scrollbar only.
+/// Disables content drag-scroll so click-drag can select text (GigaMux pattern; also needed when a touch screen is reported).
+fn text_scroll() -> egui::ScrollArea {
+    use egui::scroll_area::ScrollSource;
+    egui::ScrollArea::vertical().scroll_source(ScrollSource::SCROLL_BAR | ScrollSource::MOUSE_WHEEL)
+}
+
+/// Pointer travel before a worker-list press becomes a marquee instead of a click (GigaMux).
+const BOX_SELECT_SLOP: f32 = 5.0;
+
+/// In-progress click-drag rectangle for multi-select in the worker list.
+struct BoxSelect {
+    origin: egui::Pos2,
+    current: egui::Pos2,
+    /// Ctrl/Cmd held at press; union with selection at press time.
+    additive: bool,
+    baseline: BTreeSet<usize>,
+    /// True once drag exceeded [`BOX_SELECT_SLOP`].
+    active: bool,
+    /// Press started on a row (vs empty list padding).
+    started_on_row: bool,
+}
+
 /// UI helpers for persisted [`OperationMode`].
 trait OperationModeUi {
     fn toggle(self) -> Self;
@@ -613,6 +636,10 @@ struct UflApp {
     select_anchor: Option<usize>,
     /// Primary worker for the detail panel (last clicked).
     active: Option<usize>,
+    /// Click-drag marquee over the worker list (None when idle).
+    box_select: Option<BoxSelect>,
+    /// Last frame's worker-list hit rect (Ctrl+A while hovering).
+    worker_list_rect: Option<egui::Rect>,
     /// Latest status line (shown on the collapsed bottom bar).
     status: String,
     /// Session log lines (Ctrl+J panel); capped by [`trim_log`].
@@ -644,6 +671,8 @@ impl UflApp {
             selected: BTreeSet::new(),
             select_anchor: None,
             active: None,
+            box_select: None,
+            worker_list_rect: None,
             status: String::new(),
             session_log: Vec::new(),
             log_open: false,
@@ -687,24 +716,41 @@ impl UflApp {
         }
     }
 
-    /// Global shortcuts (work while typing, same as GigaMux Ctrl+J).
+    /// Global shortcuts. Ctrl+J always; everything else yields to TextEdit like GigaMux.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let (ctrl_j, ctrl_comma, alt_up, alt_down) = ctx.input(|i| {
+        let (ctrl_j, ctrl_comma, ctrl_a, alt_up, alt_down) = ctx.input(|i| {
             (
                 i.modifiers.command && i.key_pressed(egui::Key::J),
                 i.modifiers.command && i.key_pressed(egui::Key::Comma),
+                i.modifiers.command && i.key_pressed(egui::Key::A),
                 i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp),
                 i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown),
             )
         });
+        // Ctrl+J toggles log even while typing in a field (GigaMux).
         if ctrl_j {
             self.log_open = !self.log_open;
+        }
+        // Leave Ctrl+A / arrows / clipboard to the focused TextEdit.
+        if ctx.egui_wants_keyboard_input() {
+            return;
         }
         if ctrl_comma && self.dialog.is_none() {
             self.open_settings();
         }
+        // Ctrl+A while hovering the worker list selects every worker (GigaMux pane select-all).
+        if ctrl_a {
+            if let Some(rect) = self.worker_list_rect {
+                if ctx
+                    .pointer_latest_pos()
+                    .is_some_and(|p| rect.contains(p))
+                {
+                    self.select_all_workers();
+                }
+            }
+        }
         // Alt+↑/↓ reorder the active worker (same as list ↑/↓ buttons / context menu).
-        if self.dialog.is_none() && !ctx.egui_wants_keyboard_input() {
+        if self.dialog.is_none() {
             if alt_up {
                 self.move_active_worker(-1);
             } else if alt_down {
@@ -766,7 +812,8 @@ impl UflApp {
                     return;
                 }
                 ui.separator();
-                egui::ScrollArea::vertical()
+                // Read-only TextEdit: click-drag select, Ctrl+A, copy (GigaMux log panel).
+                text_scroll()
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1086,7 +1133,7 @@ impl UflApp {
                         ui.selectable_value(&mut draft.tab, WorkerEditTab::Flamenco, "Flamenco");
                     });
                     ui.separator();
-                    egui::ScrollArea::vertical()
+                    text_scroll()
                         .id_salt("worker_edit_body")
                         .max_height(400.0)
                         .show(ui, |ui| match draft.tab {
@@ -1617,6 +1664,38 @@ impl UflApp {
         }
     }
 
+    /// Select every visible worker (Ctrl+A while hovering the list).
+    fn select_all_workers(&mut self) {
+        self.apply_editor_to_active();
+        let visible = self.visible_indices();
+        self.selected.clear();
+        for &idx in &visible {
+            self.selected.insert(idx);
+        }
+        if let Some(&first) = visible.first() {
+            self.select_anchor = Some(first);
+            self.active = Some(first);
+        } else {
+            self.select_anchor = None;
+            self.active = None;
+        }
+        self.sync_editor_from_active();
+    }
+
+    /// Replace the selection set (marquee); keeps detail editor in sync.
+    fn select_workers_set(&mut self, set: BTreeSet<usize>, anchor: Option<usize>) {
+        if set == self.selected && anchor == self.select_anchor {
+            return;
+        }
+        self.apply_editor_to_active();
+        self.selected = set;
+        self.select_anchor = anchor.or_else(|| self.selected.iter().next().copied());
+        self.active = self
+            .select_anchor
+            .or_else(|| self.selected.iter().next().copied());
+        self.sync_editor_from_active();
+    }
+
     fn toggle_operation_mode(&mut self) {
         self.apply_editor_to_active();
         self.operation_mode = self.operation_mode.toggle();
@@ -1655,7 +1734,7 @@ impl UflApp {
         });
         ui.label(
             egui::RichText::new(
-                "Ctrl/Cmd+click toggle, Shift+click range, Del remove. ↑/↓ or Alt+arrows to reorder.",
+                "Ctrl+A select all, click-drag box, Ctrl/Cmd+click toggle, Shift+click range, Del remove.",
             )
             .small()
             .weak(),
@@ -1663,85 +1742,199 @@ impl UflApp {
 
         ui.add_space(6.0);
         let visible = self.visible_indices();
-        let mut clicked: Option<(usize, egui::Modifiers)> = None;
+        // Defer row clicks until after marquee handling (drag wins over click); GigaMux.
+        let mut pending_click: Option<(usize, egui::Modifiers)> = None;
         let mut secondary: Option<usize> = None;
         let mut context_delete = false;
         let mut context_move: Option<isize> = None;
+        let mut row_rects: Vec<(usize, egui::Rect)> = Vec::new();
 
+        // Wheel scrolls; primary-drag is marquee (ScrollSource drag defaults to touch-only).
         egui::ScrollArea::vertical()
             .id_salt("worker_list")
             .max_height(280.0)
             .show(ui, |ui| {
                 if visible.is_empty() {
                     ui.label("No workers yet.");
-                    return;
+                } else {
+                    let last = visible.len().saturating_sub(1);
+                    for (vis_i, &idx) in visible.iter().enumerate() {
+                        let w = &self.prefs.workers[idx];
+                        let mut caps = Vec::new();
+                        if sheepit::is_sheepit_worker(w) {
+                            caps.push("S");
+                        }
+                        if flamenco::is_flamenco_worker(w) {
+                            caps.push("F");
+                        }
+                        let caps = if caps.is_empty() {
+                            "-".to_string()
+                        } else {
+                            caps.join("")
+                        };
+                        let label = format!(
+                            "#{id} {name} [{caps}|{on}]",
+                            id = w.id,
+                            name = w.name,
+                            on = if w.enabled { "on" } else { "off" },
+                        );
+                        let selected = self.selected.contains(&idx);
+                        let response = ui.selectable_label(selected, label);
+                        row_rects.push((idx, response.rect));
+                        if response.clicked() {
+                            pending_click =
+                                Some((idx, response.ctx.input(|i| i.modifiers)));
+                        }
+                        if response.secondary_clicked() {
+                            secondary = Some(idx);
+                        }
+                        response.context_menu(|ui| {
+                            if ui
+                                .add_enabled(vis_i > 0, egui::Button::new("Move up"))
+                                .clicked()
+                            {
+                                context_move = Some(-1);
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(vis_i < last, egui::Button::new("Move down"))
+                                .clicked()
+                            {
+                                context_move = Some(1);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Delete").clicked() {
+                                context_delete = true;
+                                ui.close();
+                            }
+                        });
+                    }
                 }
-                let last = visible.len().saturating_sub(1);
-                for (vis_i, idx) in visible.into_iter().enumerate() {
-                    let w = &self.prefs.workers[idx];
-                    let mut caps = Vec::new();
-                    if sheepit::is_sheepit_worker(w) {
-                        caps.push("S");
+
+                // Trailing blank absorbs presses for marquee / clear.
+                let fill = ui.available_size().max(egui::vec2(1.0, 24.0));
+                let blank = ui.allocate_response(fill, egui::Sense::click_and_drag());
+                let list_rect = ui.min_rect().union(blank.rect);
+                self.worker_list_rect = Some(list_rect);
+
+                let (pressed, down, released, additive, pointer) = ui.ctx().input(|i| {
+                    (
+                        i.pointer.primary_pressed(),
+                        i.pointer.primary_down(),
+                        i.pointer.primary_released(),
+                        i.modifiers.command,
+                        i.pointer.interact_pos(),
+                    )
+                });
+
+                // Begin marquee on primary press inside this list only.
+                if pressed {
+                    if let Some(pos) = pointer.filter(|p| list_rect.contains(*p)) {
+                        let on_row = row_rects.iter().any(|(_, r)| r.contains(pos));
+                        let baseline = if additive {
+                            self.selected.clone()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        self.box_select = Some(BoxSelect {
+                            origin: pos,
+                            current: pos,
+                            additive,
+                            baseline,
+                            active: false,
+                            started_on_row: on_row,
+                        });
                     }
-                    if flamenco::is_flamenco_worker(w) {
-                        caps.push("F");
-                    }
-                    let caps = if caps.is_empty() {
-                        "-".to_string()
-                    } else {
-                        caps.join("")
-                    };
-                    let label = format!(
-                        "#{id} {name} [{caps}|{on}]",
-                        id = w.id,
-                        name = w.name,
-                        on = if w.enabled { "on" } else { "off" },
-                    );
-                    let selected = self.selected.contains(&idx);
-                    let response = ui.selectable_label(selected, label);
-                    if response.clicked() {
-                        clicked = Some((idx, response.ctx.input(|i| i.modifiers)));
-                    }
-                    if response.secondary_clicked() {
-                        secondary = Some(idx);
-                    }
-                    response.context_menu(|ui| {
-                        if ui
-                            .add_enabled(vis_i > 0, egui::Button::new("Move up"))
-                            .clicked()
-                        {
-                            context_move = Some(-1);
-                            ui.close();
+                }
+
+                let mut marquee_consumed = false;
+                if self.box_select.is_some() {
+                    if down {
+                        if let Some(pos) = pointer {
+                            if let Some(box_sel) = self.box_select.as_mut() {
+                                box_sel.current = pos;
+                                if !box_sel.active
+                                    && (box_sel.current - box_sel.origin).length()
+                                        >= BOX_SELECT_SLOP
+                                {
+                                    box_sel.active = true;
+                                }
+                            }
                         }
-                        if ui
-                            .add_enabled(vis_i < last, egui::Button::new("Move down"))
-                            .clicked()
-                        {
-                            context_move = Some(1);
-                            ui.close();
+                    }
+                    let active = self.box_select.as_ref().is_some_and(|b| b.active);
+                    if active {
+                        marquee_consumed = true;
+                        let (origin, current, additive, baseline) = {
+                            let b = self.box_select.as_ref().unwrap();
+                            (b.origin, b.current, b.additive, b.baseline.clone())
+                        };
+                        let rect =
+                            egui::Rect::from_two_pos(origin, current).intersect(list_rect);
+                        let fill_c = egui::Color32::from_rgba_unmultiplied(90, 160, 230, 45);
+                        let stroke =
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(90, 160, 230));
+                        ui.painter().rect_filled(rect, 0.0, fill_c);
+                        ui.painter().rect_stroke(
+                            rect,
+                            0.0,
+                            stroke,
+                            egui::StrokeKind::Outside,
+                        );
+
+                        let mut hits: BTreeSet<usize> = if additive {
+                            baseline.clone()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        for (idx, row) in &row_rects {
+                            if rect.intersects(*row) {
+                                hits.insert(*idx);
+                            }
                         }
-                        ui.separator();
-                        if ui.button("Delete").clicked() {
-                            context_delete = true;
-                            ui.close();
+                        let anchor = baseline.iter().next().copied().or_else(|| {
+                            row_rects
+                                .iter()
+                                .find(|(_, r)| rect.intersects(*r))
+                                .map(|(i, _)| *i)
+                        });
+                        self.select_workers_set(hits, anchor);
+                    }
+
+                    if released {
+                        if let Some(box_sel) = self.box_select.take() {
+                            if box_sel.active {
+                                marquee_consumed = true;
+                            } else if !box_sel.started_on_row {
+                                // Click empty space without dragging; clear (unless Ctrl).
+                                if !box_sel.additive {
+                                    self.apply_editor_to_active();
+                                    self.selected.clear();
+                                    self.select_anchor = None;
+                                    self.active = None;
+                                    self.sync_editor_from_active();
+                                }
+                                marquee_consumed = true;
+                            }
                         }
-                    });
+                    }
+                }
+
+                if !marquee_consumed {
+                    if let Some(idx) = secondary {
+                        if !self.selected.contains(&idx) {
+                            self.set_single_selection(idx);
+                        } else {
+                            self.active = Some(idx);
+                            self.sync_editor_from_active();
+                        }
+                    }
+                    if let Some((idx, modifiers)) = pending_click {
+                        self.handle_worker_click(idx, modifiers);
+                    }
                 }
             });
-
-        // Right-click on an unselected row selects it before the context menu acts.
-        if let Some(idx) = secondary {
-            if !self.selected.contains(&idx) {
-                self.set_single_selection(idx);
-            } else {
-                self.active = Some(idx);
-                self.sync_editor_from_active();
-            }
-        }
-
-        if let Some((idx, modifiers)) = clicked {
-            self.handle_worker_click(idx, modifiers);
-        }
 
         if let Some(delta) = toolbar_move.or(context_move) {
             self.move_active_worker(delta);
@@ -2043,7 +2236,7 @@ impl eframe::App for UflApp {
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            text_scroll().show(ui, |ui| {
                 self.ui_worker_detail(ui);
             });
         });
