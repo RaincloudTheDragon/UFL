@@ -1,30 +1,27 @@
-//! Remote worker start/stop via OpenSSH + scripts under `scripts/` (Avalonia parity).
+//! Remote worker start/stop via OpenSSH; legacy EncodedCommand session model (not Avalonia controller).
 
-use std::fs;
-use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use base64::Engine;
-use serde::Deserialize;
+use std::time::{Duration, Instant};
 
 use crate::flamenco;
 use crate::prefs::{GlobalSettings, WorkerConfig};
 use crate::ps_templates;
 use crate::sheepit;
-use crate::ssh::{SshClient, SshError};
+use crate::ssh::{encode_powershell_unicode_base64, SessionChild, SshClient, SshError};
 
-/// Long-running remote controller (deployed to UnifiedWorkers/controller.ps1).
-const CONTROLLER_PS1: &str = include_str!("../scripts/remote_worker_controller.ps1");
-const GET_WORKER_STATUS_PS1: &str = include_str!("../scripts/get_worker_status.ps1");
-const GATHER_DIAGNOSTICS_PS1: &str = include_str!("../scripts/gather_diagnostics.ps1");
-const START_ENSURE_PS1: &str = include_str!("../scripts/start_ensure.ps1");
-const STOP_WORKER_PS1: &str = include_str!("../scripts/stop_worker.ps1");
-/// Log-tail helper deployed as UnifiedWorkers/attach-helper.ps1.
-const ATTACH_HELPER_PS1: &str = include_str!("../scripts/remote_worker_attach.ps1");
+const ORPHAN_CLEANUP_PS1: &str = include_str!("../scripts/orphan_cleanup.ps1");
+const MANAGER_SIGNOFF_PS1: &str = include_str!("../scripts/manager_signoff.ps1");
+const EXIT_CLEANUP_PS1: &str = include_str!("../scripts/exit_cleanup.ps1");
+const BATCH_SETSTATUS_PS1: &str = include_str!("../scripts/batch_setstatus.ps1");
+const REMOTE_CRED_SIGNOFF_PS1: &str = include_str!("../scripts/remote_cred_signoff.ps1");
+
+/// Wait for ssh child to exit after Manager offline (Stop path; exit uses detached helper).
+const SESSION_DRAIN_WAIT: Duration = Duration::from_secs(2);
 
 /// Worker backend type string used on the remote (`sheepit` / `flamenco`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkerKind {
     SheepIt,
     Flamenco,
@@ -46,16 +43,60 @@ impl WorkerKind {
     }
 }
 
-/// Remote `worker-info.json` subset.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct WorkerStatus {
-    pub status: Option<String>,
-    pub worker_pid: Option<i64>,
-    pub error_message: Option<String>,
+/// Live local `ssh -t` child that owns the remote worker (legacy WT-tab equivalent).
+pub struct WorkerSession {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
 }
 
-/// Start/stop/deploy errors.
+impl WorkerSession {
+    fn from_session_child(session: SessionChild) -> Self {
+        Self {
+            child: session.child,
+            stdin: session.stdin,
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Wait briefly for the remote side to exit on its own (after Manager offline).
+    pub fn wait_brief(&mut self) -> bool {
+        let deadline = Instant::now() + SESSION_DRAIN_WAIT;
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    self.stdin = None;
+                    return true;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        false
+    }
+
+    /// Hard-kill the local SSH process (only after Manager API signoff).
+    pub fn kill(&mut self) -> Result<(), WorkerError> {
+        self.stdin = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        Ok(())
+    }
+
+    /// Release without killing; used on app exit so a detached helper can wait for Manager offline first.
+    pub fn into_pid(self) -> u32 {
+        let pid = self.child.id();
+        let WorkerSession { child, stdin } = self;
+        drop(stdin);
+        // Leak the Child handle so Drop does not wait; process keeps running for the exit helper.
+        std::mem::forget(child);
+        pid
+    }
+}
+
+/// Start/stop errors.
 #[derive(Debug)]
 pub enum WorkerError {
     Ssh(SshError),
@@ -137,317 +178,335 @@ fn build_mode_payload(
     }
 }
 
-fn staging_temp_file(prefix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!("ufl-{prefix}-{nanos}.ps1"))
-}
-
-/// SCP a small helper script into remote UnifiedWorkers (avoids giant Base64-in-script deploys).
-fn scp_helper_script(
-    ssh: &SshClient,
-    worker: &WorkerConfig,
-    contents: &str,
-    remote_name: &str,
-) -> Result<(), WorkerError> {
-    let remote_base = ssh.worker_base_path(worker)?;
-    let remote_dir = remote_base.to_string_lossy().replace('/', "\\");
-    let ensure = format!(
-        "$ProgressPreference='SilentlyContinue'; New-Item -ItemType Directory -Path '{dir}' -Force | Out-Null; Write-Output 'ok'",
-        dir = remote_dir.replace('\'', "''")
-    );
-    ssh.execute_remote_script(worker, &ensure, false)?;
-
-    let local = staging_temp_file(remote_name);
-    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
-    fs::write(&local, contents)
-        .map_err(|e| WorkerError::Payload(format!("stage {remote_name}: {e}")))?;
-    let remote_path = format!(
-        "{}\\{}",
-        remote_dir.trim_end_matches(['\\', '/']),
-        remote_name
-    );
-    let result = ssh.copy_file_to_remote(worker, &local, &remote_path);
-    let _ = fs::remove_file(&local);
-    result?;
-    Ok(())
-}
-
-/// Deploy embedded controller.ps1 to remote `%LocalAppData%\UnifiedWorkers`.
-pub fn deploy_controller(ssh: &SshClient, worker: &WorkerConfig) -> Result<(), WorkerError> {
-    scp_helper_script(ssh, worker, CONTROLLER_PS1, "controller.ps1")
-}
-
-/// SCP controller only when absent or byte-length differs (keeps Start closer to one-shot legacy SSH).
-fn deploy_controller_if_needed(ssh: &SshClient, worker: &WorkerConfig) -> Result<(), WorkerError> {
-    let remote_base = ssh.worker_base_path(worker)?;
-    let remote_path = format!(
-        "{}\\controller.ps1",
-        remote_base
-            .to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches(['\\', '/'])
-    );
-    let expected = CONTROLLER_PS1.len();
-    let check = format!(
-        "$p='{path}'; if (Test-Path -LiteralPath $p) {{ (Get-Item -LiteralPath $p).Length }} else {{ 'MISSING' }}",
-        path = remote_path.replace('\'', "''")
-    );
-    let out = ssh.execute_remote_script(worker, &check, false).unwrap_or_default();
-    let line = out
-        .lines()
-        .map(str::trim)
-        .rev()
-        .find(|l| !l.is_empty())
-        .unwrap_or("MISSING");
-    if line.parse::<usize>().ok() == Some(expected) {
-        crate::log::worker(
-            &worker.name,
-            format!("start: controller up-to-date ({expected} bytes)"),
-        );
-        return Ok(());
-    }
-    crate::log::worker(
-        &worker.name,
-        format!("start: deploying controller ({line} -> {expected} bytes)"),
-    );
-    deploy_controller(ssh, worker)
-}
-
-/// Deploy embedded attach-helper.ps1 to remote `%LocalAppData%\UnifiedWorkers`.
-pub fn deploy_attach_helper(ssh: &SshClient, worker: &WorkerConfig) -> Result<(), WorkerError> {
-    scp_helper_script(ssh, worker, ATTACH_HELPER_PS1, "attach-helper.ps1")
-}
-
-/// Deploy attach helper and open an interactive SSH log session (Avalonia `AttachToWorkerAsync`).
-pub fn attach_worker(
-    ssh: &SshClient,
-    worker: &WorkerConfig,
-    kind: WorkerKind,
-) -> Result<(), WorkerError> {
-    ensure_worker_ready(worker, kind)?;
-    deploy_attach_helper(ssh, worker)?;
-
-    let remote_base = ssh.worker_base_path(worker)?;
-    // Remote is Windows; keep backslashes for PowerShell -Command quoting.
-    let remote_helper = format!(
-        "{}\\attach-helper.ps1",
-        remote_base.to_string_lossy().trim_end_matches(['\\', '/']).replace('/', "\\")
-    );
-    let escaped_helper = remote_helper.replace('\'', "''");
-    // Match Avalonia: -Command "& '…\attach-helper.ps1' -WorkerName "…" -WorkerType "…""
-    let remote_cmd = format!(
-        "powershell.exe -NoLogo -NoProfile -NoExit -ExecutionPolicy Bypass -Command \"& '{escaped_helper}' -WorkerName \"{}\" -WorkerType \"{}\"\"",
-        worker.name,
-        kind.as_str()
-    );
-    ssh.start_interactive_ssh(worker, &remote_cmd)?;
-    Ok(())
-}
-
-fn get_worker_status(
-    ssh: &SshClient,
-    worker: &WorkerConfig,
-    kind: WorkerKind,
-) -> Result<Option<WorkerStatus>, WorkerError> {
-    let script = ps_templates::fill(
-        GET_WORKER_STATUS_PS1,
-        &[
-            ("WORKER_TYPE", kind.as_str()),
-            ("WORKER_NAME", &worker.name),
-        ],
-    );
-    let output = match ssh.execute_remote_script(worker, &script, false) {
-        Ok(o) => o,
-        Err(_) => return Ok(None),
-    };
-    if output.trim().is_empty() {
-        return Ok(None);
-    }
-    let json_text = extract_json_object(&output);
-    let Some(json_text) = json_text else {
-        return Ok(None);
-    };
-    match serde_json::from_str::<WorkerStatus>(&json_text) {
-        Ok(s) => Ok(Some(s)),
-        Err(_) => Ok(None),
-    }
-}
-
-fn extract_json_object(output: &str) -> Option<String> {
-    if let Some(line) = output.lines().map(str::trim).find(|l| l.starts_with('{')) {
-        return Some(line.to_string());
-    }
-    let start = output.find('{')?;
-    let end = output.rfind('}')?;
-    if end > start {
-        Some(output[start..=end].to_string())
-    } else {
-        None
-    }
-}
-
-fn gather_diagnostics(ssh: &SshClient, worker: &WorkerConfig, kind: WorkerKind) -> String {
-    let script = ps_templates::fill(
-        GATHER_DIAGNOSTICS_PS1,
-        &[
-            ("WORKER_TYPE", kind.as_str()),
-            ("WORKER_NAME", &worker.name),
-        ],
-    );
-    match ssh.execute_remote_script(worker, &script, false) {
-        Ok(o) => o.trim().to_string(),
-        Err(e) => format!("Unable to gather diagnostics: {e}"),
-    }
-}
-
-/// Start remote worker under the controller for `kind` (Avalonia `StartWorkerAsync`).
+/// Start a legacy-style session: one long-lived `ssh -t` running the mode payload.
 pub fn start_worker(
     ssh: &SshClient,
     worker: &WorkerConfig,
     global: &GlobalSettings,
     kind: WorkerKind,
-) -> Result<(), WorkerError> {
+) -> Result<WorkerSession, WorkerError> {
     ensure_worker_ready(worker, kind)?;
-    // Redeploy controller only when missing/size differs (legacy start is one SSH; avoid extra SCP).
-    crate::log::worker(&worker.name, "start: ensuring controller");
-    deploy_controller_if_needed(ssh, worker)?;
-
-    let payload_script = build_mode_payload(worker, global, kind)?;
-    // Avalonia: UTF-16LE bytes then Base64 for payload.b64.
-    let payload_utf16: Vec<u8> = payload_script
-        .encode_utf16()
-        .flat_map(|u| u.to_le_bytes())
-        .collect();
-    let payload_base64 = base64::engine::general_purpose::STANDARD.encode(payload_utf16);
-
-    let remote_base = ssh.worker_base_path(worker)?;
-    let state_dir = remote_base
-        .join(kind.as_str())
-        .join(&worker.name)
-        .join("state");
-    let payload_b64_path = state_dir.join("payload.b64");
-    let payload_b64_str = payload_b64_path.to_string_lossy().replace('/', "\\");
-
-    // One SSH: write payload.b64 + ensure/start controller (legacy is a single remote invocation).
-    crate::log::worker(&worker.name, "start: payload + ensure");
-    let ensure_body = ps_templates::fill(
-        START_ENSURE_PS1,
-        &[
-            ("WORKER_NAME", &worker.name),
-            ("WORKER_TYPE", kind.as_str()),
-            ("PAYLOAD_B64_PATH", &payload_b64_str),
-        ],
-    );
-    // Separate SSH calls: combining payload + ensure mangled PS quoting; also keeps progress clear.
-    crate::log::worker(&worker.name, "start: writing payload.b64");
-    let write_payload = format!(
-        "$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; \
-         $dir = Split-Path -Parent '{path}'; \
-         New-Item -ItemType Directory -Path $dir -Force | Out-Null; \
-         [IO.File]::WriteAllText('{path}', '{b64}', [Text.Encoding]::UTF8); \
-         Write-Output 'payload.b64 ready'",
-        path = payload_b64_str.replace('\'', "''"),
-        b64 = payload_base64.replace('\'', "''"),
-    );
-    if let Err(e) = ssh.execute_remote_script(worker, &write_payload, false) {
-        return Err(WorkerError::Payload(format!("write payload.b64: {e}")));
-    }
-
-    crate::log::worker(&worker.name, "start: ensure/launch");
-    let ensure_output = match ssh.execute_remote_script(worker, &ensure_body, false) {
-        Ok(o) => {
+    // Do NOT call Manager setstatus offline here; a queued offline request makes the new worker shut down right after sign-on (seen as "started ok" then Manager goes offline).
+    // Best-effort remote cleanup with a hard cap; a wedged SSH host must not block Start.
+    crate::log::worker(&worker.name, "start: orphan cleanup");
+    {
+        let cleanup_worker = worker.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let ssh = SshClient::new();
+            let _ = orphan_cleanup(&ssh, &cleanup_worker, kind);
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(Duration::from_secs(20)).is_err() {
             crate::log::worker(
                 &worker.name,
-                format!(
-                    "start: ensure done: {}",
-                    o.lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .last()
-                        .unwrap_or("(ok)")
-                ),
+                "start: orphan cleanup timed out (continuing)",
             );
-            o
-        }
-        Err(e) => format!("EnsureScript execution error: {e}"),
-    };
-
-    crate::log::worker(&worker.name, "start: waiting for running status");
-    thread::sleep(Duration::from_millis(500));
-
-    let mut status: Option<WorkerStatus> = None;
-    for i in 0..5 {
-        status = get_worker_status(ssh, worker, kind)?;
-        let label = status
-            .as_ref()
-            .and_then(|s| s.status.as_deref())
-            .unwrap_or("?");
-        let pid = status.as_ref().and_then(|s| s.worker_pid).unwrap_or(0);
-        crate::log::worker(
-            &worker.name,
-            format!("start: poll {}/5 status={label} pid={pid}", i + 1),
-        );
-        if status_is_running(status.as_ref()) {
-            break;
-        }
-        if i < 4 {
-            thread::sleep(Duration::from_millis(400));
         }
     }
+    // Brief gap so sshd can drop the cleanup connection before the long-lived session.
+    thread::sleep(Duration::from_millis(300));
 
-    let ok = status_is_running(status.as_ref());
+    let payload_script = build_mode_payload(worker, global, kind)?;
+    crate::log::worker(&worker.name, "start: spawning ssh -t session");
+    let session = ssh
+        .spawn_session_script(worker, &payload_script)
+        .map_err(|e| WorkerError::StartFailed {
+            status: "session".into(),
+            detail: e.to_string(),
+        })?;
+    crate::log::worker(
+        &worker.name,
+        format!("start: session up (local ssh pid {})", session.child.id()),
+    );
+    Ok(WorkerSession::from_session_child(session))
+}
 
-    if !ok {
-        let diagnostics = gather_diagnostics(ssh, worker, kind);
-        let error_message = status
-            .as_ref()
-            .and_then(|s| s.error_message.clone())
-            .unwrap_or_else(|| "Worker failed to start. Check logs for details.".into());
-        let status_text = status
-            .as_ref()
-            .and_then(|s| s.status.clone())
-            .unwrap_or_else(|| "unknown".into());
-        let ensure_info = if ensure_output.trim().is_empty() {
-            String::new()
+/// Manager API offline from the control PC, then tear down ssh + force leftovers.
+pub fn stop_worker(
+    ssh: &SshClient,
+    worker: &WorkerConfig,
+    global: &GlobalSettings,
+    kind: WorkerKind,
+    mut session: Option<WorkerSession>,
+) -> Result<(), WorkerError> {
+    ensure_worker_ready(worker, kind)?;
+    if kind == WorkerKind::Flamenco {
+        // 1) Ask Manager for offline while the worker is still connected (IPv4-forced).
+        crate::log::worker(&worker.name, "stop: Manager offline (local API, IPv4)");
+        match manager_signoff_local(worker, global) {
+            Ok(()) => crate::log::worker(&worker.name, "stop: Manager offline ok"),
+            Err(e) => {
+                crate::log::worker(&worker.name, format!("stop: Manager offline incomplete: {e}"))
+            }
+        }
+        // 2) Force-kill remote flamenco before tearing down local ssh (Start-Process orphans otherwise).
+        crate::log::worker(&worker.name, "stop: remote process cleanup");
+        let _ = orphan_cleanup(ssh, worker, kind);
+        // 3) Credential sign-off clears error→offline if the process never unregistered cleanly.
+        crate::log::worker(&worker.name, "stop: credential sign-off");
+        let _ = remote_cred_signoff(ssh, worker, global);
+    }
+    // 4) Tear down local ssh last (remote work above needs the host reachable).
+    if let Some(ref mut s) = session {
+        if !s.wait_brief() {
+            crate::log::worker(
+                &worker.name,
+                format!("stop: killing ssh session pid {}", s.pid()),
+            );
+            let _ = s.kill();
         } else {
-            format!("\n\n=== EnsureScript Output ===\n{ensure_output}")
-        };
-        return Err(WorkerError::StartFailed {
-            status: status_text,
-            detail: format!("{error_message}\n\n{diagnostics}{ensure_info}"),
-        });
+            crate::log::worker(&worker.name, "stop: ssh session exited after signoff");
+        }
     }
-
     Ok(())
 }
 
-/// True when status script reports running (may be payload host and/or flamenco-worker.exe).
-fn status_is_running(status: Option<&WorkerStatus>) -> bool {
-    status
-        .map(|s| s.status.as_deref() == Some("running"))
-        .unwrap_or(false)
+/// Ask Flamenco Manager (from this PC) to set the worker offline. No SSH.
+pub fn manager_signoff_local(
+    worker: &WorkerConfig,
+    global: &GlobalSettings,
+) -> Result<(), WorkerError> {
+    let resolved = flamenco::FlamencoResolved::from_prefs(worker, global)?;
+    if resolved.manager_url.trim().is_empty() {
+        return Ok(());
+    }
+    let script = ps_templates::fill(
+        MANAGER_SIGNOFF_PS1,
+        &[
+            ("WORKER_NAME", &worker.name),
+            ("MANAGER_URL", &resolved.manager_url),
+        ],
+    );
+    run_local_powershell(&script)?;
+    Ok(())
 }
 
-/// Stop remote worker like closing a legacy launcher tab: Ctrl+C shared console + quit (no long wait).
-pub fn stop_worker(
+/// On the worker host: POST worker/sign-off with flamenco-worker-credentials.yaml (clears error).
+pub fn remote_cred_signoff(
+    ssh: &SshClient,
+    worker: &WorkerConfig,
+    global: &GlobalSettings,
+) -> Result<(), WorkerError> {
+    let resolved = flamenco::FlamencoResolved::from_prefs(worker, global)?;
+    let script = ps_templates::fill(
+        REMOTE_CRED_SIGNOFF_PS1,
+        &[
+            ("MANAGER_URL", &resolved.manager_url),
+            ("WORKER_PATH", &resolved.worker_path),
+        ],
+    );
+    ssh.execute_remote_script(worker, &script, false)?;
+    Ok(())
+}
+
+/// Best-effort alias used by revive / callers that previously used remote SSH signoff.
+pub fn remote_signoff(
+    _ssh: &SshClient,
+    worker: &WorkerConfig,
+    global: &GlobalSettings,
+    kind: WorkerKind,
+) -> Result<(), WorkerError> {
+    if kind != WorkerKind::Flamenco {
+        return Ok(());
+    }
+    manager_signoff_local(worker, global)
+}
+
+/// Thin remote force-cleanup for leftover flamenco-worker / old controller / scheduled tasks.
+pub fn orphan_cleanup(
     ssh: &SshClient,
     worker: &WorkerConfig,
     kind: WorkerKind,
 ) -> Result<(), WorkerError> {
-    ensure_worker_ready(worker, kind)?;
     let script = ps_templates::fill(
-        STOP_WORKER_PS1,
+        ORPHAN_CLEANUP_PS1,
         &[
             ("WORKER_TYPE", kind.as_str()),
             ("WORKER_NAME", &worker.name),
         ],
     );
-    // Prefer stdin/temp-file runner; stop script is no longer a tiny EncodedCommand one-liner.
     ssh.execute_remote_script(worker, &script, false)?;
     Ok(())
+}
+
+/// Fire Manager `setstatus offline` for many workers from this PC (no poll). Call while ssh still up.
+pub fn batch_setstatus_offline(
+    manager_url: &str,
+    worker_names: &[String],
+) -> Result<(), WorkerError> {
+    if manager_url.trim().is_empty() || worker_names.is_empty() {
+        return Ok(());
+    }
+    let names = worker_names.join(",");
+    let script = ps_templates::fill(
+        BATCH_SETSTATUS_PS1,
+        &[
+            ("MANAGER_URL", manager_url.trim()),
+            ("WORKER_NAMES", &names),
+        ],
+    );
+    run_local_powershell_timeout(&script, Duration::from_secs(10))
+}
+
+/// Spawn a no-window helper that waits for Manager offline, then kills ssh PIDs.
+///
+/// Avoid `CREATE_BREAKAWAY_FROM_JOB`; it returns Access Denied under Cursor/job-constrained hosts.
+pub fn spawn_exit_cleanup(
+    manager_url: &str,
+    worker_names: &[String],
+    ssh_pids: &[u32],
+) -> Result<(), WorkerError> {
+    if worker_names.is_empty() && ssh_pids.is_empty() {
+        return Ok(());
+    }
+    let names = worker_names.join(",");
+    let pids = ssh_pids
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = ps_templates::fill(
+        EXIT_CLEANUP_PS1,
+        &[
+            ("MANAGER_URL", manager_url.trim()),
+            ("WORKER_NAMES", &names),
+            ("SSH_PIDS", &pids),
+        ],
+    );
+    let script = script.strip_prefix('\u{feff}').unwrap_or(&script);
+    let encoded = encode_powershell_unicode_base64(script);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Try least-privileged flags first; BREAKAWAY is omitted (Access Denied in jobs).
+        for flags in [
+            CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+            CREATE_NO_WINDOW,
+        ] {
+            let mut cmd = Command::new("powershell");
+            cmd.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags);
+            match cmd.spawn() {
+                Ok(_) => return Ok(()),
+                Err(_) => continue,
+            }
+        }
+        return Err(WorkerError::Payload(
+            "exit cleanup spawn: Access is denied (all flag sets)".into(),
+        ));
+    }
+
+    #[cfg(not(windows))]
+    {
+        Command::new("powershell")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| WorkerError::Payload(format!("exit cleanup spawn: {e}")))?;
+        Ok(())
+    }
+}
+
+/// Run a short PowerShell script on the UFL control PC (Manager API).
+fn run_local_powershell(script: &str) -> Result<(), WorkerError> {
+    run_local_powershell_timeout(script, Duration::from_secs(16))
+}
+
+fn run_local_powershell_timeout(script: &str, limit: Duration) -> Result<(), WorkerError> {
+    let script = script.strip_prefix('\u{feff}').unwrap_or(script);
+    let encoded = encode_powershell_unicode_base64(script);
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+        &encoded,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| WorkerError::Payload(format!("local powershell: {e}")))?;
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = String::new();
+                let mut stderr = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = std::io::Read::read_to_string(&mut out, &mut stdout);
+                }
+                if let Some(mut err) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
+                }
+                let detail = {
+                    let s = stdout.trim();
+                    let e = stderr.trim();
+                    if !s.is_empty() && !e.is_empty() {
+                        format!("{s} | {e}")
+                    } else if !s.is_empty() {
+                        s.to_string()
+                    } else {
+                        e.to_string()
+                    }
+                };
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(WorkerError::Payload(if detail.is_empty() {
+                    format!("local powershell exit {}", status.code().unwrap_or(-1))
+                } else {
+                    detail
+                }));
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(40)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(WorkerError::Payload(
+                    "local powershell timed out on control PC".into(),
+                ));
+            }
+            Err(e) => return Err(WorkerError::Payload(format!("local powershell wait: {e}"))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -455,52 +514,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn controller_script_is_embedded() {
-        assert!(CONTROLLER_PS1.contains("param("));
-        assert!(CONTROLLER_PS1.contains("WorkerName"));
-        assert!(CONTROLLER_PS1.contains("commands.txt"));
+    fn start_path_uses_session_spawn_not_controller() {
+        assert!(ORPHAN_CLEANUP_PS1.contains("Orphan cleanup done"));
+        assert!(MANAGER_SIGNOFF_PS1.contains("manager_signoff"));
+        let _ = std::any::type_name::<WorkerSession>();
     }
 
     #[test]
-    fn ensure_breaks_away_from_ssh_job() {
-        // schtasks /IT lands in the console session; Register-ScheduledTask from SSH often never runs.
-        assert!(START_ENSURE_PS1.contains("schtasks /Create"));
-        assert!(START_ENSURE_PS1.contains("/IT"));
-        assert!(START_ENSURE_PS1.contains("wscript.exe"));
-        assert!(START_ENSURE_PS1.contains("start-controller.vbs"));
-        assert!(START_ENSURE_PS1.contains("Win32_Process"));
-        assert!(START_ENSURE_PS1.contains("Invoke-CimMethod"));
-        assert!(START_ENSURE_PS1.contains("falling back to WMI"));
-        assert!(!START_ENSURE_PS1.contains("run-controller.cmd"));
-        assert!(!START_ENSURE_PS1.contains("Register-ScheduledTask"));
+    fn orphan_cleanup_script_is_embedded() {
+        assert!(ORPHAN_CLEANUP_PS1.contains("@@WORKER_NAME@@"));
+        assert!(ORPHAN_CLEANUP_PS1.contains("Orphan cleanup done"));
+        assert!(ORPHAN_CLEANUP_PS1.contains("flamenco-worker"));
     }
 
     #[test]
-    fn helper_scripts_have_placeholders() {
-        assert!(CONTROLLER_PS1.contains("param("));
-        assert!(GET_WORKER_STATUS_PS1.contains("@@WORKER_TYPE@@"));
-        assert!(GATHER_DIAGNOSTICS_PS1.contains("@@WORKER_NAME@@"));
-        assert!(START_ENSURE_PS1.contains("@@WORKER_NAME@@"));
-        assert!(START_ENSURE_PS1.contains("@@WORKER_TYPE@@"));
-        assert!(START_ENSURE_PS1.contains("@@PAYLOAD_B64_PATH@@"));
-        assert!(STOP_WORKER_PS1.contains("@@WORKER_NAME@@"));
-        assert!(ATTACH_HELPER_PS1.contains("param("));
+    fn manager_signoff_is_local_api_only() {
+        assert!(MANAGER_SIGNOFF_PS1.contains("worker-mgt/workers"));
+        assert!(MANAGER_SIGNOFF_PS1.contains("setstatus"));
+        assert!(MANAGER_SIGNOFF_PS1.contains("Resolve-ManagerIpv4"));
+        assert!(MANAGER_SIGNOFF_PS1.contains("is offline"));
+        assert!(MANAGER_SIGNOFF_PS1.contains("do NOT treat as offline"));
+        assert!(BATCH_SETSTATUS_PS1.contains("Resolve-ManagerIpv4"));
+        assert!(EXIT_CLEANUP_PS1.contains("Resolve-ManagerIpv4"));
+        assert!(!MANAGER_SIGNOFF_PS1.contains("GenerateConsoleCtrlEvent"));
+        assert!(!MANAGER_SIGNOFF_PS1.contains("taskkill"));
     }
 
     #[test]
-    fn attach_helper_script_is_embedded() {
-        assert!(ATTACH_HELPER_PS1.contains("param("));
-        assert!(ATTACH_HELPER_PS1.contains("WorkerName"));
-        assert!(ATTACH_HELPER_PS1.contains("WorkerType"));
-        assert!(ATTACH_HELPER_PS1.contains("Attach session"));
-    }
-
-    #[test]
-    fn extract_json_from_noisy_output() {
-        let out = "warn\n{\"Status\":\"running\",\"WorkerPid\":1}\n";
-        let j = extract_json_object(out).expect("json");
-        let st: WorkerStatus = serde_json::from_str(&j).expect("parse");
-        assert_eq!(st.status.as_deref(), Some("running"));
+    fn exit_cleanup_waits_before_taskkill() {
+        assert!(EXIT_CLEANUP_PS1.contains("setstatus"));
+        assert!(EXIT_CLEANUP_PS1.contains("taskkill"));
+        assert!(EXIT_CLEANUP_PS1.contains("@@SSH_PIDS@@"));
+        assert!(BATCH_SETSTATUS_PS1.contains("setstatus"));
+        // Offline poll must appear before taskkill in the script body.
+        let off = EXIT_CLEANUP_PS1.find("offline").expect("offline");
+        let kill = EXIT_CLEANUP_PS1.find("taskkill").expect("taskkill");
+        assert!(off < kill);
     }
 
     #[test]

@@ -5,8 +5,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
 
 use base64::Engine;
 use crate::prefs::WorkerConfig;
@@ -385,6 +387,112 @@ impl SshClient {
         args.push(remote_command.to_string());
         spawn_interactive_ssh(ssh_exe(), &args)
     }
+
+    /// Legacy-style long-lived worker session: `ssh -t` + PowerShell running `script`.
+    ///
+    /// Does not wait. Keeps stdin open so callers can send Ctrl+C (`0x03`) for Flamenco signoff (same as typing Ctrl+C in a WT tab). Uses a sentinel-ended stdin upload so large payloads never hit argv limits and stdin is not closed after the script starts.
+    pub fn spawn_session_script(
+        &self,
+        worker: &WorkerConfig,
+        script: &str,
+    ) -> Result<SessionChild, SshError> {
+        let mut parts = Self::parts_for(worker);
+        parts.request_pty = true;
+        let mut args = Self::build_ssh_args(&parts, true);
+        // Read lines until sentinel (not ReadToEnd) so the SSH stdin pipe stays open for Ctrl+C.
+        const WRAPPER: &str = concat!(
+            "$ProgressPreference='SilentlyContinue'; ",
+            "$p=Join-Path ([IO.Path]::GetTempPath()) ('ufl-sess-'+[guid]::NewGuid().ToString()+'.ps1'); ",
+            "try { ",
+            "$sb=New-Object System.Text.StringBuilder; ",
+            "while ($null -ne ($line=[Console]::In.ReadLine())) { ",
+            "if ($line -eq '__UFL_SCRIPT_END__') { break }; ",
+            "[void]$sb.AppendLine($line) ",
+            "}; ",
+            "[IO.File]::WriteAllText($p,$sb.ToString(),[Text.UTF8Encoding]::new($false)); ",
+            "& $p; ",
+            "exit $LASTEXITCODE ",
+            "} finally { ",
+            "Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue ",
+            "}"
+        );
+        let encoded = encode_powershell_unicode_base64(WRAPPER);
+        // Interactive session (not -NonInteractive): ConPTY so remote Ctrl+C reaches Flamenco.
+        args.push(format!(
+            "powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}"
+        ));
+        let script = script.strip_prefix('\u{feff}').unwrap_or(script);
+        spawn_session_ssh(ssh_exe(), &args, script)
+    }
+}
+
+/// Local `ssh -t` child with stdin held open for PTY Ctrl+C signoff.
+pub struct SessionChild {
+    pub child: Child,
+    pub stdin: Option<ChildStdin>,
+}
+
+/// Spawn ssh without waiting; upload script via stdin + sentinel; keep stdin open.
+///
+/// Always `CREATE_NO_WINDOW` on Windows; no artist-visible console. Flamenco Manager signoff is done via the Manager API before this child is killed (not via local Ctrl+C).
+fn spawn_session_ssh(exe: &str, args: &[String], stdin_text: &str) -> Result<SessionChild, SshError> {
+    // Windows ConPTY ReadLine wants CRLF; bare LF can make the wrapper mis-parse or exit early on some hosts.
+    let body = stdin_text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut upload = body.replace('\n', "\r\n");
+    if !upload.ends_with("\r\n") {
+        upload.push_str("\r\n");
+    }
+    upload.push_str("__UFL_SCRIPT_END__\r\n");
+
+    // One retry: some hosts drop the first ssh -t right after a prior cleanup session.
+    let mut last_status = -1;
+    for attempt in 1..=2 {
+        let mut cmd = Command::new(exe);
+        cmd.args(args)
+            .current_dir(home_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn()?;
+        let mut stdin = child.stdin.take().ok_or_else(|| SshError::CommandFailed {
+            exit_code: -1,
+            detail: "SSH session stdin not available".into(),
+        })?;
+        stdin.write_all(upload.as_bytes())?;
+        stdin.flush()?;
+        // Settle long enough for EncodedCommand + payload to reach Start-Process -Wait.
+        thread::sleep(Duration::from_millis(if attempt == 1 { 1200 } else { 2000 }));
+        match child.try_wait()? {
+            Some(status) => {
+                last_status = status.code().unwrap_or(-1);
+                if attempt == 1 {
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                return Err(SshError::CommandFailed {
+                    exit_code: last_status,
+                    detail: "SSH worker session exited immediately (remote script failed to stay up)"
+                        .into(),
+                });
+            }
+            None => {
+                return Ok(SessionChild {
+                    child,
+                    stdin: Some(stdin),
+                });
+            }
+        }
+    }
+    Err(SshError::CommandFailed {
+        exit_code: last_status,
+        detail: "SSH worker session exited immediately (remote script failed to stay up)".into(),
+    })
 }
 
 fn spawn_interactive_ssh(exe: &str, args: &[String]) -> Result<(), SshError> {
@@ -654,7 +762,7 @@ mod tests {
     fn scp_remote_target_has_no_embedded_quotes() {
         // Regression: host:"/C:/Program Files/…" became ""/C:/…"" under Windows scp.
         let posix = "/C:/Program Files/Blender Foundation/Flamenco/flamenco-worker.exe";
-        let remote = format!("{}:{}", "i9kf", posix);
+        let remote = format!("{}:{}", "worker-host", posix);
         assert!(!remote.contains('"'), "{remote}");
         assert!(remote.contains("Program Files"));
     }

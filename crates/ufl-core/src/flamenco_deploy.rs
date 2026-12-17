@@ -371,26 +371,26 @@ pub fn deploy_flamenco_yaml(
     Ok(())
 }
 
-/// Stop via controller, force-kill leftover processes, redeploy YAML, start.
+/// Force-kill leftovers, redeploy YAML, start a new legacy ssh -t session.
 pub fn revive_flamenco_worker(
     ssh: &SshClient,
     worker: &WorkerConfig,
     global: &GlobalSettings,
-) -> Result<(), WorkerError> {
+) -> Result<worker::WorkerSession, WorkerError> {
     worker::ensure_worker_ready(worker, WorkerKind::Flamenco)?;
     let resolved = FlamencoResolved::from_prefs(worker, global)?;
-    log_w(worker, "revive: soft stop");
-    // Soft stop through UnifiedWorkers controller (best-effort).
-    let _ = worker::stop_worker(ssh, worker, WorkerKind::Flamenco);
-    thread::sleep(Duration::from_secs(2));
+    log_w(worker, "revive: signoff");
+    let _ = worker::remote_signoff(ssh, worker, global, WorkerKind::Flamenco);
+    log_w(worker, "revive: orphan cleanup");
+    let _ = worker::orphan_cleanup(ssh, worker, WorkerKind::Flamenco);
+    thread::sleep(Duration::from_millis(500));
     log_w(worker, "revive: force-kill");
     force_kill_flamenco(ssh, worker, &resolved.worker_exe)?;
-    thread::sleep(Duration::from_secs(1));
+    thread::sleep(Duration::from_millis(500));
     log_w(worker, "revive: redeploy YAML");
     deploy_flamenco_yaml(ssh, worker, global)?;
     log_w(worker, "revive: start");
-    worker::start_worker(ssh, worker, global, WorkerKind::Flamenco)?;
-    Ok(())
+    worker::start_worker(ssh, worker, global, WorkerKind::Flamenco)
 }
 
 fn force_kill_flamenco(

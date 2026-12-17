@@ -1,12 +1,11 @@
 //! Unified Farm Launcher desktop shell (egui/eframe; no webview).
-//! SheepIt / Flamenco operation mode, OpenSSH Start/Stop/Attach/Flamenco ops.
+//! SheepIt / Flamenco operation mode, OpenSSH Start/Stop/Flamenco ops.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-
 use eframe::egui;
 use ufl_core::flamenco::{self, DEFAULT_FLAMENCO_REMOTE_DIR, TASK_TYPE_PRESETS};
 use ufl_core::flamenco_deploy;
@@ -17,7 +16,7 @@ use ufl_core::prefs::{
 };
 use ufl_core::sheepit;
 use ufl_core::ssh::SshClient;
-use ufl_core::worker::{self, WorkerKind};
+use ufl_core::worker::{self, WorkerKind, WorkerSession};
 
 fn main() -> eframe::Result<()> {
     // Keep panics and UI errors visible in `cargo run` / debug terminals.
@@ -227,14 +226,25 @@ impl OperationModeUi for OperationMode {
     }
 }
 
-/// Background Start/Stop/Attach / Flamenco deploy result for the UI thread.
+/// Background Start/Stop / Flamenco deploy result for the UI thread.
 enum JobEvent {
-    StartOk { name: String, mode: String },
-    StopOk { name: String, mode: String },
-    AttachOk { name: String, mode: String },
+    StartOk {
+        name: String,
+        mode: String,
+        kind: WorkerKind,
+        session: WorkerSession,
+    },
+    StopOk {
+        name: String,
+        mode: String,
+        kind: WorkerKind,
+    },
     DeployBinariesOk { name: String, detail: String },
     DeployYamlOk { name: String },
-    ReviveOk { name: String },
+    ReviveOk {
+        name: String,
+        session: WorkerSession,
+    },
     Failed { action: String, name: String, detail: String },
     /// Ends a selection-scoped batch; clears `job_busy`. Optional summary for multi-worker runs.
     BatchFinished { summary: Option<String> },
@@ -245,7 +255,6 @@ enum JobEvent {
 enum BatchOp {
     Start,
     Stop,
-    Attach,
     DeployBinaries,
     DeployYaml,
     Revive,
@@ -256,7 +265,6 @@ impl BatchOp {
         match self {
             Self::Start => "Starting",
             Self::Stop => "Stopping",
-            Self::Attach => "Attaching",
             Self::DeployBinaries => "Deploying binaries to",
             Self::DeployYaml => "Deploying YAML to",
             Self::Revive => "Reviving",
@@ -267,7 +275,6 @@ impl BatchOp {
         match self {
             Self::Start => "Start",
             Self::Stop => "Stop",
-            Self::Attach => "Attach",
             Self::DeployBinaries => "Deploy binaries",
             Self::DeployYaml => "Deploy YAML",
             Self::Revive => "Revive",
@@ -283,61 +290,55 @@ impl BatchOp {
 }
 
 /// Run one remote op for a single worker. Returns `(event, success)`.
+/// `prior_session` is the live ssh -t child for this worker when Stop/Start/Revive must sign off first.
 fn execute_batch_op(
     op: BatchOp,
     worker: &WorkerConfig,
     global: &GlobalSettings,
     kind: WorkerKind,
     mode_name: &str,
+    prior_session: Option<WorkerSession>,
 ) -> (JobEvent, bool) {
     let ssh = SshClient::new();
     let name = worker.name.clone();
     match op {
-        BatchOp::Start => match worker::start_worker(&ssh, worker, global, kind) {
-            Ok(()) => (
-                JobEvent::StartOk {
-                    name,
-                    mode: mode_name.to_string(),
-                },
-                true,
-            ),
-            Err(e) => (
-                JobEvent::Failed {
-                    action: "start".into(),
-                    name,
-                    detail: e.to_string(),
-                },
-                false,
-            ),
-        },
-        BatchOp::Stop => match worker::stop_worker(&ssh, worker, kind) {
+        BatchOp::Start => {
+            // Sign off previous instance before starting (hard-kill alone leaves Manager in error).
+            if let Some(prior) = prior_session {
+                let _ = worker::stop_worker(&ssh, worker, global, kind, Some(prior));
+            }
+            match worker::start_worker(&ssh, worker, global, kind) {
+                Ok(session) => (
+                    JobEvent::StartOk {
+                        name,
+                        mode: mode_name.to_string(),
+                        kind,
+                        session,
+                    },
+                    true,
+                ),
+                Err(e) => (
+                    JobEvent::Failed {
+                        action: "start".into(),
+                        name,
+                        detail: e.to_string(),
+                    },
+                    false,
+                ),
+            }
+        }
+        BatchOp::Stop => match worker::stop_worker(&ssh, worker, global, kind, prior_session) {
             Ok(()) => (
                 JobEvent::StopOk {
                     name,
                     mode: mode_name.to_string(),
+                    kind,
                 },
                 true,
             ),
             Err(e) => (
                 JobEvent::Failed {
                     action: "stop".into(),
-                    name,
-                    detail: e.to_string(),
-                },
-                false,
-            ),
-        },
-        BatchOp::Attach => match worker::attach_worker(&ssh, worker, kind) {
-            Ok(()) => (
-                JobEvent::AttachOk {
-                    name,
-                    mode: mode_name.to_string(),
-                },
-                true,
-            ),
-            Err(e) => (
-                JobEvent::Failed {
-                    action: "attach".into(),
                     name,
                     detail: e.to_string(),
                 },
@@ -367,17 +368,28 @@ fn execute_batch_op(
                 false,
             ),
         },
-        BatchOp::Revive => match flamenco_deploy::revive_flamenco_worker(&ssh, worker, global) {
-            Ok(()) => (JobEvent::ReviveOk { name }, true),
-            Err(e) => (
-                JobEvent::Failed {
-                    action: "revive".into(),
-                    name,
-                    detail: e.to_string(),
-                },
-                false,
-            ),
-        },
+        BatchOp::Revive => {
+            if let Some(prior) = prior_session {
+                let _ = worker::stop_worker(
+                    &ssh,
+                    worker,
+                    global,
+                    WorkerKind::Flamenco,
+                    Some(prior),
+                );
+            }
+            match flamenco_deploy::revive_flamenco_worker(&ssh, worker, global) {
+                Ok(session) => (JobEvent::ReviveOk { name, session }, true),
+                Err(e) => (
+                    JobEvent::Failed {
+                        action: "revive".into(),
+                        name,
+                        detail: e.to_string(),
+                    },
+                    false,
+                ),
+            }
+        }
     }
 }
 
@@ -657,10 +669,12 @@ struct UflApp {
     task_type_input: String,
     /// SheepIt GPU editor for the active worker.
     gpu_edit: String,
-    /// In-flight Start/Stop/Attach (blocks overlapping remote jobs).
+    /// In-flight Start/Stop (blocks overlapping remote jobs).
     job_busy: bool,
     job_tx: Sender<JobEvent>,
     job_rx: Receiver<JobEvent>,
+    /// Live ssh -t children (legacy WT-tab equivalent); killed on Stop / exit.
+    sessions: HashMap<(String, WorkerKind), WorkerSession>,
     /// Settings / Add Worker modal (None when closed).
     dialog: Option<DialogKind>,
     /// Remote job failure popup (separate so Settings is not clobbered).
@@ -690,6 +704,7 @@ impl UflApp {
             job_busy: false,
             job_tx,
             job_rx,
+            sessions: HashMap::new(),
             dialog: None,
             pending_alert: None,
         };
@@ -1331,14 +1346,19 @@ impl UflApp {
     fn poll_jobs(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.job_rx.try_recv() {
             match ev {
-                JobEvent::StartOk { name, mode } => {
+                JobEvent::StartOk {
+                    name,
+                    mode,
+                    kind,
+                    session,
+                } => {
+                    // Prior session was already signed off on the Start worker thread.
+                    let _ = self.sessions.insert((name.clone(), kind), session);
                     self.set_status(format!("Worker '{name}' ({mode}) started successfully."));
                 }
-                JobEvent::StopOk { name, mode } => {
-                    self.set_status(format!("Stop command sent to worker '{name}' ({mode})."));
-                }
-                JobEvent::AttachOk { name, mode } => {
-                    self.set_status(format!("Attach session started for '{name}' ({mode})."));
+                JobEvent::StopOk { name, mode, kind } => {
+                    self.sessions.remove(&(name.clone(), kind));
+                    self.set_status(format!("Worker '{name}' ({mode}) stopped (signed off)."));
                 }
                 JobEvent::DeployBinariesOk { name, detail } => {
                     self.set_status(format!("Deployed Flamenco binaries to '{name}': {detail}"));
@@ -1346,7 +1366,10 @@ impl UflApp {
                 JobEvent::DeployYamlOk { name } => {
                     self.set_status(format!("Deployed flamenco-worker.yaml to '{name}'."));
                 }
-                JobEvent::ReviveOk { name } => {
+                JobEvent::ReviveOk { name, session } => {
+                    let _ = self
+                        .sessions
+                        .insert((name.clone(), WorkerKind::Flamenco), session);
                     self.set_status(format!("Revived Flamenco worker '{name}'."));
                 }
                 JobEvent::Failed { action, name, detail } => {
@@ -1385,7 +1408,7 @@ impl UflApp {
         }
     }
 
-    /// True when at least one selected worker can run Start/Stop/Attach for the current mode.
+    /// True when at least one selected worker can run Start/Stop for the current mode.
     fn selection_supports_mode(&self) -> bool {
         self.selected.iter().any(|&i| {
             self.prefs
@@ -1487,9 +1510,6 @@ impl UflApp {
                     op.progress_verb()
                 )
             }
-            BatchOp::Attach => {
-                format!("Attaching to {mode_name} on {count} worker{plural}: {names}...")
-            }
             BatchOp::DeployBinaries => {
                 format!("Deploying Flamenco binaries to {count} worker{plural}: {names}...")
             }
@@ -1502,11 +1522,24 @@ impl UflApp {
         };
         self.set_status_verbose(progress);
 
-        // One OS thread per worker so remotes run concurrently (SSH/SCP is the bottleneck).
+        // Hand live ssh -t sessions to the worker threads so they can PTY Ctrl+C signoff before kill.
+        let session_kind = if matches!(op, BatchOp::Revive) {
+            WorkerKind::Flamenco
+        } else {
+            kind
+        };
+        let take_prior = matches!(op, BatchOp::Start | BatchOp::Stop | BatchOp::Revive);
+
+        // One OS thread per worker so remotes run concurrently (SSH is the bottleneck).
         let remaining = Arc::new(AtomicUsize::new(count));
         let ok_count = Arc::new(AtomicUsize::new(0));
         let fail_count = Arc::new(AtomicUsize::new(0));
         for worker in workers {
+            let prior_session = if take_prior {
+                self.sessions.remove(&(worker.name.clone(), session_kind))
+            } else {
+                None
+            };
             let tx = tx.clone();
             let global = global.clone();
             let mode_name = mode_name.clone();
@@ -1514,7 +1547,8 @@ impl UflApp {
             let ok_count = Arc::clone(&ok_count);
             let fail_count = Arc::clone(&fail_count);
             thread::spawn(move || {
-                let (ev, success) = execute_batch_op(op, &worker, &global, kind, &mode_name);
+                let (ev, success) =
+                    execute_batch_op(op, &worker, &global, kind, &mode_name, prior_session);
                 if success {
                     ok_count.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -2203,6 +2237,54 @@ impl UflApp {
             }
         }
     }
+
+    /// Manager setstatus while sessions live, then detach wait+kill (or sync fallback). Keeps UI short.
+    fn stop_session_workers_on_exit(&mut self) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let n = self.sessions.len();
+        ufl_core::log::plain(format!("exit: signing off {n} worker(s)..."));
+        let manager_url = self
+            .prefs
+            .global_settings
+            .flamenco_manager_url
+            .trim()
+            .to_string();
+        let mut names = Vec::new();
+        let mut sessions = Vec::new();
+        for ((name, kind), session) in self.sessions.drain() {
+            if kind == WorkerKind::Flamenco {
+                names.push(name);
+            }
+            sessions.push(session);
+        }
+        let pids: Vec<u32> = sessions.iter().map(|s| s.pid()).collect();
+
+        // Critical: request offline WHILE ssh/flamenco are still connected (IPv4-forced).
+        match worker::batch_setstatus_offline(&manager_url, &names) {
+            Ok(()) => ufl_core::log::plain("exit: Manager setstatus offline issued"),
+            Err(e) => ufl_core::log::plain(format!("exit: setstatus: {e}")),
+        }
+
+        match worker::spawn_exit_cleanup(&manager_url, &names, &pids) {
+            Ok(()) => {
+                ufl_core::log::plain("exit: cleanup helper started");
+                for session in sessions {
+                    let _ = session.into_pid();
+                }
+            }
+            Err(e) => {
+                ufl_core::log::plain(format!(
+                    "exit: helper spawn failed ({e}); waiting then killing locally"
+                ));
+                thread::sleep(std::time::Duration::from_secs(8));
+                for mut session in sessions {
+                    let _ = session.kill();
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for UflApp {
@@ -2237,15 +2319,6 @@ impl eframe::App for UflApp {
                             .clicked()
                         {
                             self.run_selected_batch(BatchOp::Stop);
-                        }
-                        if ui
-                            .button("Attach")
-                            .on_hover_text(
-                                "Open interactive SSH log sessions for selected workers (current mode)",
-                            )
-                            .clicked()
-                        {
-                            self.run_selected_batch(BatchOp::Attach);
                         }
                     });
                     let flamenco_ops = self.selection_has_flamenco();
@@ -2316,5 +2389,6 @@ impl eframe::App for UflApp {
 
     fn on_exit(&mut self) {
         self.autosave_prefs();
+        self.stop_session_workers_on_exit();
     }
 }

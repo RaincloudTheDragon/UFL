@@ -248,11 +248,16 @@ $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
-# Controller no longer captures stdout; append beside state/payload.ps1 → logs/worker.log.
+# Controller holds worker.log open; AppendAllText(FileShare.Read) fails; use ReadWrite share.
 $uflLog = Join-Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'logs') 'worker.log'
 function Write-UflLog([string]$Message) {{
     $line = '[FLAMENCO {{0}}] {{1}}' -f (Get-Date).ToUniversalTime().ToString('u'), $Message
-    try {{ [IO.File]::AppendAllText($uflLog, $line + [Environment]::NewLine) }} catch {{}}
+    try {{
+        $fs = [IO.FileStream]::new($uflLog, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+        $sw = [IO.StreamWriter]::new($fs, [Text.UTF8Encoding]::new($false))
+        $sw.WriteLine($line)
+        $sw.Dispose()
+    }} catch {{}}
     Write-Host $line
 }}
 
@@ -265,23 +270,47 @@ try {{
     if ($driveMaps.Count -eq 0) {{
         Write-UflLog 'Leaving existing network drive maps intact (no global drive maps configured).'
     }} else {{
+        # Soft-fail + 5s cap: bad creds otherwise block ~15s+ each and Start feels hung.
+        function Invoke-NetUseTimed([string]$ArgsLine, [int]$TimeoutMs = 5000) {{
+            $outFile = Join-Path $env:TEMP ('ufl-netuse-' + [guid]::NewGuid().ToString() + '.txt')
+            $errFile = Join-Path $env:TEMP ('ufl-netuse-err-' + [guid]::NewGuid().ToString() + '.txt')
+            $p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList @('/c', $ArgsLine) -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            if (-not $p.WaitForExit($TimeoutMs)) {{
+                try {{ $p.Kill() }} catch {{}}
+                Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+                return [pscustomobject]@{{ Code = 1460; Output = 'net use timed out' }}
+            }}
+            $text = ((Get-Content -LiteralPath $outFile -Raw -EA SilentlyContinue) + (Get-Content -LiteralPath $errFile -Raw -EA SilentlyContinue)).Trim()
+            Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+            return [pscustomobject]@{{ Code = [int]$p.ExitCode; Output = $text }}
+        }}
         Write-UflLog ('Applying {{0}} global drive map(s)...' -f $driveMaps.Count)
         foreach ($map in $driveMaps) {{
             $drive = [string]$map.Drive
             $unc = [string]$map.Unc
-            Write-UflLog ("Mapping $drive -> $unc")
-            cmd /c "net use `"$drive`" /delete /y" | Out-Null
-            cmd /c "net use `"$unc`" /delete /y" | Out-Null
-            if ([string]::IsNullOrWhiteSpace($shareUser)) {{
-                $mapOut = cmd /c "net use `"$drive`" `"$unc`" /persistent:no" 2>&1
-                $mapCode = $LASTEXITCODE
-            }} else {{
-                $mapOut = cmd /c "net use `"$drive`" `"$unc`" /persistent:no /user:`"$shareUser`" `"$sharePass`"" 2>&1
-                $mapCode = $LASTEXITCODE
+            # Never delete-then-remap when the letter already works; that causes 1219 and leaves F: dead.
+            if (Test-Path -LiteralPath "$drive\") {{
+                Write-UflLog ("Drive $drive already available; leaving interactive/session map as-is.")
+                continue
             }}
-            if ($mapCode -ne 0) {{
-                Write-UflLog ("Error: net use failed for $drive ($mapCode): $mapOut")
-                exit 1
+            Write-UflLog ("Mapping $drive -> $unc")
+            if ([string]::IsNullOrWhiteSpace($shareUser)) {{
+                $mapResult = Invoke-NetUseTimed ("net use `"$drive`" `"$unc`" /persistent:no")
+            }} else {{
+                $mapResult = Invoke-NetUseTimed ("net use `"$drive`" `"$unc`" /persistent:no /user:`"$shareUser`" `"$sharePass`"")
+                # 1219 = same server already connected under another user; retry with session creds.
+                if ($mapResult.Code -ne 0 -and ("$($mapResult.Output)" -match '1219')) {{
+                    Write-UflLog ("net use /user hit 1219 for $drive; retrying without explicit credentials.")
+                    $mapResult = Invoke-NetUseTimed ("net use `"$drive`" `"$unc`" /persistent:no")
+                }}
+            }}
+            if ($mapResult.Code -ne 0) {{
+                if (Test-Path -LiteralPath "$drive\") {{
+                    Write-UflLog ("Warn: net use failed for $drive ($($mapResult.Code)); letter still reachable, continuing. $($mapResult.Output)")
+                }} else {{
+                    Write-UflLog ("Warn: net use failed for $drive ($($mapResult.Code)); continuing without it. $($mapResult.Output)")
+                }}
+                continue
             }}
             Write-UflLog ("Mapped $drive -> $unc")
         }}
@@ -296,7 +325,8 @@ try {{
         exit 1
     }}
     Write-UflLog ("Starting {exe} in $workerPath")
-    # Legacy launcher uses -NoNewWindow so the worker shares the host console. Closing that console (terminal tab X) delivers Ctrl+C and Flamenco signs off cleanly at the Manager. Hidden +stdio-redirect had no console, so taskkill left the Manager in error.
+    # Start-Process -NoNewWindow -Wait: stable under ssh -t (plain `&` exited immediately on some hosts).
+    # Orphans on hard ssh kill are handled by Stop: remote taskkill + cred sign-off before local ssh teardown.
     $workerProcess = Start-Process -FilePath $exePath -WorkingDirectory $workerPath -NoNewWindow -PassThru -Wait
     $exitCode = $workerProcess.ExitCode
     Write-UflLog ("Flamenco worker exited with code $exitCode")
@@ -441,6 +471,16 @@ mod tests {
         assert!(script.contains(r"C:\Flamenco") || script.contains("C:\\Flamenco"));
         assert!(script.contains("Payload script starting"));
         assert!(script.contains("Write-UflLog"));
+        assert!(script.contains("FileShare]::ReadWrite"));
+        assert!(script.contains("Warn: net use failed"));
+        assert!(script.contains("continuing without it"));
+        assert!(script.contains("already available"));
+        assert!(script.contains("Invoke-NetUseTimed"));
+        assert!(script.contains("net use timed out"));
+        assert!(script.contains("1219"));
+        assert!(script.contains("Start-Process -FilePath $exePath"));
+        assert!(script.contains("-NoNewWindow"));
+        assert!(!script.contains("Error: net use failed"));
         assert!(!script.contains("192.168."));
     }
 

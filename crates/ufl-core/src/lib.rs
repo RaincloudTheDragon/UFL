@@ -32,6 +32,6 @@ pub use ssh::{
     encode_powershell_unicode_base64, RemoteOs, SshClient, SshConnectionParts, SshError,
 };
 pub use worker::{
-    attach_worker, deploy_attach_helper, deploy_controller, start_worker, stop_worker, WorkerError,
-    WorkerKind, WorkerStatus,
+    batch_setstatus_offline, manager_signoff_local, orphan_cleanup, remote_signoff,
+    spawn_exit_cleanup, start_worker, stop_worker, WorkerError, WorkerKind, WorkerSession,
 };
