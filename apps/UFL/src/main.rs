@@ -1,5 +1,5 @@
 //! Unified Farm Launcher desktop shell (egui/eframe; no webview).
-//! SheepIt / Flamenco operation mode, payload preview, OpenSSH Start/Stop/Attach/Flamenco ops.
+//! SheepIt / Flamenco operation mode, OpenSSH Start/Stop/Attach/Flamenco ops.
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -7,13 +7,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use eframe::egui;
-use ufl_core::flamenco::{self, FlamencoError, DEFAULT_FLAMENCO_REMOTE_DIR, TASK_TYPE_PRESETS};
+use ufl_core::flamenco::{self, DEFAULT_FLAMENCO_REMOTE_DIR, TASK_TYPE_PRESETS};
 use ufl_core::flamenco_deploy;
 use ufl_core::prefs::{
     self, default_flamenco_task_types, lines_to_list, list_to_lines, next_worker_id, FlamencoConfig,
     GlobalSettings, OperationMode, Prefs, SheepItConfig, SshConfig, WorkerConfig, WorkerTypeConfig,
 };
-use ufl_core::sheepit::{self, SheepItError};
+use ufl_core::sheepit;
 use ufl_core::ssh::SshClient;
 use ufl_core::worker::{self, WorkerKind};
 
@@ -176,12 +176,9 @@ impl SettingsDraft {
     }
 }
 
-/// Draft for Avalonia Add/Edit Worker modal.
+/// Draft for Add Worker modal (edit happens inline on the main window).
 #[derive(Debug, Clone)]
 struct WorkerEditDraft {
-    is_new: bool,
-    /// Index into `prefs.workers` when editing; unused for add.
-    edit_index: Option<usize>,
     tab: WorkerEditTab,
     id: i32,
     name: String,
@@ -211,8 +208,6 @@ impl WorkerEditDraft {
     fn for_new(prefs: &Prefs) -> Self {
         let id = next_worker_id(&prefs.workers);
         Self {
-            is_new: true,
-            edit_index: None,
             tab: WorkerEditTab::Basic,
             id,
             name: format!("worker-{id}"),
@@ -229,61 +224,6 @@ impl WorkerEditDraft {
             task_type_input: String::new(),
             network_drives: Vec::new(),
             network_paths: Vec::new(),
-            drive_input: String::new(),
-            path_input: String::new(),
-            selected_drive: None,
-            selected_path: None,
-            error: String::new(),
-        }
-    }
-
-    fn from_worker(idx: usize, worker: &WorkerConfig) -> Self {
-        let has_sheepit = worker.worker_types.sheepit.is_some();
-        let sheepit_gpu = worker
-            .worker_types
-            .sheepit
-            .as_ref()
-            .map(|s| {
-                if s.gpu.trim().is_empty() {
-                    "OPTIX_0".into()
-                } else {
-                    s.gpu.clone()
-                }
-            })
-            .unwrap_or_else(|| "OPTIX_0".into());
-        let flamenco = worker.worker_types.flamenco.as_ref();
-        let network_drives = flamenco
-            .map(|f| f.network_drives.clone())
-            .unwrap_or_default();
-        let network_paths = flamenco
-            .map(|f| f.network_paths.clone())
-            .unwrap_or_default();
-        let flamenco_install_dir = flamenco
-            .map(|f| f.install_dir.clone())
-            .unwrap_or_default();
-        let flamenco_manager_url = flamenco
-            .map(|f| f.manager_url.clone())
-            .unwrap_or_default();
-        let task_types = flamenco.map(|f| f.task_types.clone()).unwrap_or_default();
-        Self {
-            is_new: false,
-            edit_index: Some(idx),
-            tab: WorkerEditTab::Basic,
-            id: worker.id,
-            name: worker.name.clone(),
-            enabled: worker.enabled,
-            ssh_host: worker.ssh.host.clone(),
-            ssh_port: worker.ssh.port,
-            ssh_args: worker.ssh.args.clone(),
-            has_sheepit,
-            sheepit_gpu,
-            has_flamenco: flamenco.is_some(),
-            flamenco_install_dir,
-            flamenco_manager_url,
-            task_types,
-            task_type_input: String::new(),
-            network_drives,
-            network_paths,
             drive_input: String::new(),
             path_input: String::new(),
             selected_drive: None,
@@ -356,22 +296,21 @@ struct UflApp {
     selected: BTreeSet<usize>,
     /// Anchor index for Shift+click ranges (visible-list semantics).
     select_anchor: Option<usize>,
-    /// Primary worker for the detail / payload panel (last clicked).
+    /// Primary worker for the detail panel (last clicked).
     active: Option<usize>,
     status: String,
     /// Flamenco multiline editors for the active worker.
     drives_edit: String,
     paths_edit: String,
+    /// Custom task_type input for the active Flamenco worker.
+    task_type_input: String,
     /// SheepIt GPU editor for the active worker.
     gpu_edit: String,
-    /// SheepIt JAR URL list (global) multiline buffer.
-    jar_urls_edit: String,
-    payload_preview: String,
     /// In-flight Start/Stop/Attach (blocks overlapping remote jobs).
     job_busy: bool,
     job_tx: Sender<JobEvent>,
     job_rx: Receiver<JobEvent>,
-    /// Avalonia Settings / Add / Edit Worker modal (None when closed).
+    /// Settings / Add Worker modal (None when closed).
     dialog: Option<DialogKind>,
 }
 
@@ -379,7 +318,6 @@ impl UflApp {
     fn new() -> Self {
         let prefs = prefs::load();
         let _ = prefs::ensure_logs_dir();
-        let jar_urls_edit = list_to_lines(&prefs.global_settings.sheepit_jar_urls);
         let (job_tx, job_rx) = mpsc::channel();
         let operation_mode = prefs.operation_mode;
         let mut app = Self {
@@ -392,9 +330,8 @@ impl UflApp {
             status: String::new(),
             drives_edit: String::new(),
             paths_edit: String::new(),
+            task_type_input: String::new(),
             gpu_edit: String::new(),
-            jar_urls_edit,
-            payload_preview: String::new(),
             job_busy: false,
             job_tx,
             job_rx,
@@ -434,42 +371,10 @@ impl UflApp {
         self.dialog = Some(DialogKind::WorkerEdit(WorkerEditDraft::for_new(&self.prefs)));
     }
 
-    fn open_edit_worker(&mut self) {
-        self.apply_editor_to_active();
-        let Some(idx) = self.active else {
-            self.set_status("Select a worker to edit.");
-            return;
-        };
-        let Some(worker) = self.prefs.workers.get(idx).cloned() else {
-            return;
-        };
-        self.dialog = Some(DialogKind::WorkerEdit(WorkerEditDraft::from_worker(
-            idx, &worker,
-        )));
-    }
-
-    fn open_edit_worker_at(&mut self, idx: usize) {
-        self.apply_editor_to_active();
-        let Some(worker) = self.prefs.workers.get(idx).cloned() else {
-            return;
-        };
-        if !self.selected.contains(&idx) {
-            self.set_single_selection(idx);
-        } else {
-            self.active = Some(idx);
-            self.sync_editor_from_active();
-        }
-        self.dialog = Some(DialogKind::WorkerEdit(WorkerEditDraft::from_worker(
-            idx, &worker,
-        )));
-    }
-
     fn apply_settings_ok(&mut self, draft: SettingsDraft) {
         self.prefs.global_settings = draft.into_global_settings();
-        self.jar_urls_edit = list_to_lines(&self.prefs.global_settings.sheepit_jar_urls);
         self.mark_prefs_dirty();
         self.autosave_prefs();
-        self.refresh_payload_preview();
         if !self.prefs_dirty {
             self.set_status("Settings saved.");
         }
@@ -479,19 +384,8 @@ impl UflApp {
         let worker = draft.to_worker_config();
         let name = worker.name.clone();
         let id = worker.id;
-        let idx = if draft.is_new {
-            self.prefs.workers.push(worker);
-            self.prefs.workers.len() - 1
-        } else if let Some(idx) = draft.edit_index {
-            if idx < self.prefs.workers.len() {
-                self.prefs.workers[idx] = worker;
-                idx
-            } else {
-                return;
-            }
-        } else {
-            return;
-        };
+        self.prefs.workers.push(worker);
+        let idx = self.prefs.workers.len() - 1;
         // Select without apply_editor_to_active so stale inline buffers do not overwrite the draft.
         self.selected.clear();
         self.selected.insert(idx);
@@ -500,9 +394,8 @@ impl UflApp {
         self.sync_editor_from_active();
         self.mark_prefs_dirty();
         self.autosave_prefs();
-        self.refresh_payload_preview();
         if !self.prefs_dirty {
-            self.set_status(format!("Saved worker '{name}' (#{id})."));
+            self.set_status(format!("Added worker '{name}' (#{id})."));
         }
     }
 
@@ -624,15 +517,10 @@ impl UflApp {
                 }
             }
             DialogKind::WorkerEdit(draft) => {
-                let title = if draft.is_new {
-                    "Add Worker"
-                } else {
-                    "Edit Worker"
-                };
                 let modal = egui::Modal::new(egui::Id::unique("ufl_worker_edit")).show(ctx, |ui| {
                     ui.set_min_width(480.0);
                     ui.set_max_height(520.0);
-                    ui.heading(title);
+                    ui.heading("Add Worker");
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut draft.tab, WorkerEditTab::Basic, "Basic Info");
                         ui.selectable_value(&mut draft.tab, WorkerEditTab::SheepIt, "SheepIt");
@@ -644,9 +532,6 @@ impl UflApp {
                         .max_height(400.0)
                         .show(ui, |ui| match draft.tab {
                             WorkerEditTab::Basic => {
-                                if !draft.is_new {
-                                    ui.label(format!("Id: {}", draft.id));
-                                }
                                 ui.label("Worker name:");
                                 ui.text_edit_singleline(&mut draft.name);
                                 ui.checkbox(&mut draft.enabled, "Enabled");
@@ -1170,8 +1055,8 @@ impl UflApp {
         let Some(idx) = self.active else {
             self.drives_edit.clear();
             self.paths_edit.clear();
+            self.task_type_input.clear();
             self.gpu_edit.clear();
-            self.payload_preview.clear();
             return;
         };
         let Some(worker) = self.prefs.workers.get(idx) else {
@@ -1186,17 +1071,15 @@ impl UflApp {
             self.drives_edit.clear();
             self.paths_edit.clear();
         }
+        self.task_type_input.clear();
         if let Some(s) = worker.worker_types.sheepit.as_ref() {
             self.gpu_edit = s.gpu.clone();
         } else {
             self.gpu_edit.clear();
         }
-        self.refresh_payload_preview();
     }
 
     fn apply_editor_to_active(&mut self) {
-        self.prefs.global_settings.sheepit_jar_urls = lines_to_list(&self.jar_urls_edit);
-
         let Some(idx) = self.active else {
             return;
         };
@@ -1227,55 +1110,6 @@ impl UflApp {
         }
     }
 
-    fn refresh_payload_preview(&mut self) {
-        self.apply_editor_to_active();
-        let Some(idx) = self.active else {
-            self.payload_preview.clear();
-            return;
-        };
-        let Some(worker) = self.prefs.workers.get(idx) else {
-            self.payload_preview.clear();
-            return;
-        };
-
-        match self.operation_mode {
-            OperationMode::Flamenco => match flamenco::build_payload(worker, &self.prefs.global_settings)
-            {
-                Ok(script) => {
-                    self.payload_preview = script;
-                }
-                Err(FlamencoError::NotConfigured) => {
-                    self.payload_preview.clear();
-                    self.set_status(format!(
-                        "Worker '{}' does not have Flamenco configured.",
-                        worker.name
-                    ));
-                }
-                Err(e) => {
-                    self.payload_preview.clear();
-                    self.set_status(format!("Flamenco payload: {e}"));
-                }
-            },
-            OperationMode::SheepIt => match sheepit::build_payload(worker, &self.prefs.global_settings)
-            {
-                Ok(script) => {
-                    self.payload_preview = script;
-                }
-                Err(SheepItError::NotConfigured) => {
-                    self.payload_preview.clear();
-                    self.set_status(format!(
-                        "Worker '{}' does not have SheepIt configured.",
-                        worker.name
-                    ));
-                }
-                Err(e) => {
-                    self.payload_preview.clear();
-                    self.set_status(format!("SheepIt payload: {e}"));
-                }
-            },
-        }
-    }
-
     fn delete_selected_workers(&mut self) {
         if self.selected.is_empty() {
             return;
@@ -1295,8 +1129,8 @@ impl UflApp {
         self.active = None;
         self.drives_edit.clear();
         self.paths_edit.clear();
+        self.task_type_input.clear();
         self.gpu_edit.clear();
-        self.payload_preview.clear();
         self.mark_prefs_dirty();
         self.autosave_prefs();
         self.set_status(format!(
@@ -1344,23 +1178,13 @@ impl UflApp {
         self.mark_prefs_dirty();
         self.autosave_prefs();
         self.set_status(format!("Operation mode: {}.", self.operation_mode.display_name()));
-        self.refresh_payload_preview();
     }
 
     fn ui_worker_list(&mut self, ui: &mut egui::Ui) {
         ui.heading("Workers");
-        ui.horizontal(|ui| {
-            if ui.button("Add worker").clicked() {
-                self.open_add_worker();
-            }
-            if ui
-                .add_enabled(self.active.is_some(), egui::Button::new("Edit"))
-                .on_hover_text("Edit selected worker")
-                .clicked()
-            {
-                self.open_edit_worker();
-            }
-        });
+        if ui.button("Add worker").clicked() {
+            self.open_add_worker();
+        }
         ui.label(
             egui::RichText::new("Ctrl/Cmd+click toggle, Shift+click range, Del remove.")
                 .small()
@@ -1372,7 +1196,6 @@ impl UflApp {
         let mut clicked: Option<(usize, egui::Modifiers)> = None;
         let mut secondary: Option<usize> = None;
         let mut context_delete = false;
-        let mut context_edit: Option<usize> = None;
 
         egui::ScrollArea::vertical()
             .id_salt("worker_list")
@@ -1411,10 +1234,6 @@ impl UflApp {
                         secondary = Some(idx);
                     }
                     response.context_menu(|ui| {
-                        if ui.button("Edit").clicked() {
-                            context_edit = Some(idx);
-                            ui.close();
-                        }
                         if ui.button("Delete").clicked() {
                             context_delete = true;
                             ui.close();
@@ -1437,10 +1256,6 @@ impl UflApp {
             self.handle_worker_click(idx, modifiers);
         }
 
-        if let Some(idx) = context_edit {
-            self.open_edit_worker_at(idx);
-        }
-
         if context_delete {
             self.delete_selected_workers();
         }
@@ -1453,92 +1268,8 @@ impl UflApp {
         }
     }
 
-    fn ui_global_for_mode(&mut self, ui: &mut egui::Ui) {
-        match self.operation_mode {
-            OperationMode::Flamenco => {
-                ui.heading("Flamenco (global)");
-                ui.label("Install root (control PC):");
-                if ui
-                    .text_edit_singleline(&mut self.prefs.global_settings.flamenco_install_root)
-                    .changed()
-                {
-                    self.mark_prefs_dirty();
-                    self.refresh_payload_preview();
-                }
-                ui.label(format!(
-                    "Default remote install/cwd (empty = {DEFAULT_FLAMENCO_REMOTE_DIR}):"
-                ));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(
-                            &mut self.prefs.global_settings.flamenco_worker_path,
-                        )
-                        .hint_text(DEFAULT_FLAMENCO_REMOTE_DIR),
-                    )
-                    .changed()
-                {
-                    self.mark_prefs_dirty();
-                    self.refresh_payload_preview();
-                }
-                ui.label("Executable name (empty = flamenco-worker.exe):");
-                if ui
-                    .text_edit_singleline(&mut self.prefs.global_settings.flamenco_worker_exe)
-                    .changed()
-                {
-                    self.mark_prefs_dirty();
-                    self.refresh_payload_preview();
-                }
-                ui.label("Default Manager URL:");
-                if ui
-                    .text_edit_singleline(&mut self.prefs.global_settings.flamenco_manager_url)
-                    .changed()
-                {
-                    self.mark_prefs_dirty();
-                    self.refresh_payload_preview();
-                }
-                ui.label("Default task_types:");
-                ui.label(
-                    egui::RichText::new(self.prefs.global_settings.flamenco_task_types.join(", "))
-                        .small()
-                        .weak(),
-                );
-            }
-            OperationMode::SheepIt => {
-                ui.heading("SheepIt (global)");
-                ui.label("Username:");
-                if ui
-                    .text_edit_singleline(&mut self.prefs.global_settings.sheep_it_username)
-                    .changed()
-                {
-                    self.mark_prefs_dirty();
-                    self.refresh_payload_preview();
-                }
-                ui.label("Render key:");
-                if ui
-                    .text_edit_singleline(&mut self.prefs.global_settings.sheep_it_render_key)
-                    .changed()
-                {
-                    self.mark_prefs_dirty();
-                    self.refresh_payload_preview();
-                }
-                ui.label("JAR URLs (one per line):");
-                if ui
-                    .add(
-                        egui::TextEdit::multiline(&mut self.jar_urls_edit)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(3),
-                    )
-                    .changed()
-                {
-                    self.mark_prefs_dirty();
-                    self.refresh_payload_preview();
-                }
-            }
-        }
-    }
-
     fn ui_worker_detail(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Selected worker");
+        ui.heading("Worker settings");
         if self.selected.len() > 1 {
             ui.label(format!(
                 "{} workers selected. Editing active worker below.",
@@ -1558,6 +1289,7 @@ impl UflApp {
         {
             let worker = &mut self.prefs.workers[idx];
             let mut touched = false;
+            ui.label(format!("Id: {}", worker.id));
             ui.horizontal(|ui| {
                 ui.label("Name");
                 if ui.text_edit_singleline(&mut worker.name).changed() {
@@ -1596,15 +1328,78 @@ impl UflApp {
         ui.add_space(8.0);
         match self.operation_mode {
             OperationMode::Flamenco => {
-                let has = self.prefs.workers[idx].worker_types.flamenco.is_some();
-                if !has {
-                    ui.label("This worker has no Flamenco configuration.");
-                    if ui.button("Enable Flamenco on this worker").clicked() {
+                let mut has = self.prefs.workers[idx].worker_types.flamenco.is_some();
+                if ui.checkbox(&mut has, "Enable Flamenco Worker").changed() {
+                    if has {
                         flamenco::ensure_flamenco(&mut self.prefs.workers[idx]);
-                        self.mark_prefs_dirty();
-                        self.sync_editor_from_active();
+                    } else {
+                        self.prefs.workers[idx].worker_types.flamenco = None;
                     }
-                } else {
+                    self.mark_prefs_dirty();
+                    self.sync_editor_from_active();
+                }
+                if self.prefs.workers[idx].worker_types.flamenco.is_some() {
+                    {
+                        let flamenco = flamenco::ensure_flamenco(&mut self.prefs.workers[idx]);
+                        let mut touched = false;
+                        ui.label("Install dir override (empty = Settings default):");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut flamenco.install_dir)
+                                    .hint_text(DEFAULT_FLAMENCO_REMOTE_DIR),
+                            )
+                            .changed()
+                        {
+                            touched = true;
+                        }
+                        ui.label("Manager URL override (empty = Settings default):");
+                        if ui.text_edit_singleline(&mut flamenco.manager_url).changed() {
+                            touched = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.label("task_types:");
+                        ui.horizontal_wrapped(|ui| {
+                            for preset in TASK_TYPE_PRESETS {
+                                let on = flamenco.task_types.iter().any(|t| t == preset);
+                                if ui.selectable_label(on, *preset).clicked() {
+                                    if let Some(i) =
+                                        flamenco.task_types.iter().position(|t| t == preset)
+                                    {
+                                        flamenco.task_types.remove(i);
+                                    } else {
+                                        flamenco.task_types.push((*preset).to_string());
+                                    }
+                                    touched = true;
+                                }
+                            }
+                        });
+                        if !flamenco.task_types.is_empty() {
+                            ui.label(format!("Selected: {}", flamenco.task_types.join(", ")));
+                        }
+                        if touched {
+                            self.mark_prefs_dirty();
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.task_type_input)
+                                .desired_width(160.0)
+                                .hint_text("custom type"),
+                        );
+                        if ui.button("Add type").clicked() {
+                            let t = self.task_type_input.trim().to_string();
+                            if !t.is_empty() {
+                                let flamenco =
+                                    flamenco::ensure_flamenco(&mut self.prefs.workers[idx]);
+                                if !flamenco.task_types.iter().any(|x| x == &t) {
+                                    flamenco.task_types.push(t);
+                                    self.task_type_input.clear();
+                                    self.mark_prefs_dirty();
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
                     ui.label("Network drives (one per line, e.g. Z:):");
                     if ui
                         .add(
@@ -1615,7 +1410,6 @@ impl UflApp {
                         .changed()
                     {
                         self.mark_prefs_dirty();
-                        self.refresh_payload_preview();
                     }
                     ui.label("Network UNC paths (one per line):");
                     if ui
@@ -1627,60 +1421,50 @@ impl UflApp {
                         .changed()
                     {
                         self.mark_prefs_dirty();
-                        self.refresh_payload_preview();
                     }
                 }
             }
             OperationMode::SheepIt => {
-                let has = self.prefs.workers[idx].worker_types.sheepit.is_some();
-                if !has {
-                    ui.label("This worker has no SheepIt configuration.");
-                    if ui.button("Enable SheepIt on this worker").clicked() {
+                let mut has = self.prefs.workers[idx].worker_types.sheepit.is_some();
+                if ui.checkbox(&mut has, "Enable SheepIt Worker").changed() {
+                    if has {
                         sheepit::ensure_sheepit(&mut self.prefs.workers[idx]);
-                        self.mark_prefs_dirty();
-                        self.sync_editor_from_active();
+                    } else {
+                        self.prefs.workers[idx].worker_types.sheepit = None;
                     }
-                } else {
+                    self.mark_prefs_dirty();
+                    self.sync_editor_from_active();
+                }
+                if self.prefs.workers[idx].worker_types.sheepit.is_some() {
                     ui.label("GPU device id (SheepIt -gpu):");
-                    if ui.text_edit_singleline(&mut self.gpu_edit).changed() {
+                    let gpu_before = self.gpu_edit.clone();
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("gpu_preset_inline")
+                            .selected_text(&self.gpu_edit)
+                            .show_ui(ui, |ui| {
+                                for preset in GPU_PRESETS {
+                                    ui.selectable_value(
+                                        &mut self.gpu_edit,
+                                        (*preset).to_string(),
+                                        *preset,
+                                    );
+                                }
+                            });
+                        ui.text_edit_singleline(&mut self.gpu_edit);
+                    });
+                    if self.gpu_edit != gpu_before {
                         self.mark_prefs_dirty();
-                        self.refresh_payload_preview();
                     }
+                    ui.label(
+                        egui::RichText::new(
+                            "Username and Render Key are configured in Settings.",
+                        )
+                        .small()
+                        .weak(),
+                    );
                 }
             }
         }
-
-        if ui.button("Refresh payload preview").clicked() {
-            self.refresh_payload_preview();
-        }
-    }
-
-    fn ui_payload(&mut self, ui: &mut egui::Ui) {
-        ui.heading(format!(
-            "{} payload preview",
-            self.operation_mode.display_name()
-        ));
-        ui.label("Generated locally; Start sends it over SSH under the remote controller.");
-        if self.active.is_some() && !self.active_supports_mode() {
-            ui.colored_label(
-                egui::Color32::from_rgb(200, 140, 40),
-                format!(
-                    "Active worker is missing {} config.",
-                    self.operation_mode.display_name()
-                ),
-            );
-        }
-        egui::ScrollArea::both()
-            .id_salt("payload_preview")
-            .max_height(260.0)
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.payload_preview)
-                        .desired_width(f32::INFINITY)
-                        .code_editor()
-                        .interactive(false),
-                );
-            });
     }
 }
 
@@ -1698,13 +1482,6 @@ impl eframe::App for UflApp {
                     .clicked()
                 {
                     self.open_settings();
-                }
-                if ui
-                    .add_enabled(self.active.is_some(), egui::Button::new("Edit"))
-                    .on_hover_text("Edit selected worker")
-                    .clicked()
-                {
-                    self.open_edit_worker();
                 }
                 ui.add_enabled_ui(!self.job_busy, |ui| {
                     if ui.button("Start").on_hover_text("Start active worker for current mode").clicked()
@@ -1777,13 +1554,7 @@ impl eframe::App for UflApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                self.ui_global_for_mode(ui);
-                ui.add_space(12.0);
-                ui.separator();
                 self.ui_worker_detail(ui);
-                ui.add_space(12.0);
-                ui.separator();
-                self.ui_payload(ui);
             });
         });
 
