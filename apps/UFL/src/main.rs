@@ -431,6 +431,14 @@ struct SettingsDraft {
     selected_map: Option<usize>,
     /// Status from "Import from this PC" (cleared on next successful import or add).
     map_import_status: String,
+    /// Selected map uses its own username/password instead of the default share creds.
+    map_unique_creds: bool,
+    /// Edit buffer for the selected map's unique username.
+    map_username_edit: String,
+    /// Edit buffer for the selected map's unique password (blank + unchanged = keep).
+    map_password_edit: String,
+    map_password_unchanged: Option<String>,
+    map_password_visible: bool,
     network_share_username: String,
     /// Editable share password. Empty + [`Self::share_password_unchanged`] means keep the saved value.
     network_share_password: String,
@@ -461,6 +469,11 @@ impl SettingsDraft {
             map_unc_input: String::new(),
             selected_map: None,
             map_import_status: String::new(),
+            map_unique_creds: false,
+            map_username_edit: String::new(),
+            map_password_edit: String::new(),
+            map_password_unchanged: None,
+            map_password_visible: false,
             network_share_username: prefs.global_settings.network_share_username.clone(),
             // Saved share passwords stay sealed on disk; do not put plaintext in a Show-able field.
             network_share_password: String::new(),
@@ -477,7 +490,8 @@ impl SettingsDraft {
         }
     }
 
-    fn into_global_settings(&self) -> GlobalSettings {
+    fn into_global_settings(&mut self) -> GlobalSettings {
+        self.commit_selected_map_creds();
         // Blank field keeps the previously saved password; typed text replaces it.
         let network_share_password = if self.network_share_password.is_empty() {
             self.share_password_unchanged.clone().unwrap_or_default()
@@ -496,6 +510,53 @@ impl SettingsDraft {
             network_drive_maps: self.network_drive_maps.clone(),
             network_share_username: self.network_share_username.clone(),
             network_share_password,
+        }
+    }
+
+    /// Write the selected map's unique-cred edit buffers back into [`Self::network_drive_maps`].
+    fn commit_selected_map_creds(&mut self) {
+        let Some(i) = self.selected_map else {
+            return;
+        };
+        let Some(map) = self.network_drive_maps.get_mut(i) else {
+            return;
+        };
+        if !self.map_unique_creds {
+            map.username.clear();
+            map.password.clear();
+            return;
+        }
+        map.username = self.map_username_edit.trim().to_string();
+        map.password = if self.map_password_edit.is_empty() {
+            self.map_password_unchanged.clone().unwrap_or_default()
+        } else {
+            self.map_password_edit.clone()
+        };
+    }
+
+    /// Load unique-cred UI state from the selected map (password plaintext stays out of the Show-able field).
+    fn load_selected_map_creds(&mut self) {
+        self.map_username_edit.clear();
+        self.map_password_edit.clear();
+        self.map_password_visible = false;
+        self.map_password_unchanged = None;
+        let Some(map) = self
+            .selected_map
+            .and_then(|i| self.network_drive_maps.get(i))
+        else {
+            self.map_unique_creds = false;
+            return;
+        };
+        if !map.has_unique_creds() {
+            self.map_unique_creds = false;
+            return;
+        }
+        self.map_unique_creds = true;
+        self.map_username_edit = map.username.clone();
+        if map.password.is_empty() {
+            self.map_password_unchanged = None;
+        } else {
+            self.map_password_unchanged = Some(map.password.clone());
         }
     }
 
@@ -532,10 +593,17 @@ impl SettingsDraft {
         if drive.is_empty() || unc.is_empty() {
             return;
         }
-        self.network_drive_maps.push(NetworkDriveMap { drive, unc });
+        self.commit_selected_map_creds();
+        self.network_drive_maps.push(NetworkDriveMap {
+            drive,
+            unc,
+            ..Default::default()
+        });
         self.map_drive_input.clear();
         self.map_unc_input.clear();
         self.map_import_status.clear();
+        self.selected_map = Some(self.network_drive_maps.len() - 1);
+        self.load_selected_map_creds();
     }
 
     /// Replace the map list with letter↔UNC pairs from this PC's current session.
@@ -545,6 +613,7 @@ impl SettingsDraft {
                 let n = maps.len();
                 self.network_drive_maps = maps;
                 self.selected_map = None;
+                self.load_selected_map_creds();
                 self.map_import_status = if n == 0 {
                     "No mapped network drives found on this PC.".into()
                 } else {
@@ -890,7 +959,7 @@ impl UflApp {
         self.dialog = Some(DialogKind::WorkerEdit(WorkerEditDraft::for_new(&self.prefs)));
     }
 
-    fn apply_settings_ok(&mut self, draft: SettingsDraft) {
+    fn apply_settings_ok(&mut self, mut draft: SettingsDraft) {
         self.prefs.verbose = draft.verbose;
         self.prefs.global_settings = draft.into_global_settings();
         self.mark_prefs_dirty();
@@ -1111,7 +1180,17 @@ impl UflApp {
                                         }
                                         let mut clicked = None;
                                         for (i, m) in draft.network_drive_maps.iter().enumerate() {
-                                            let label = format!("{}  →  {}", m.drive, m.unc);
+                                            // Selected map may have Unique checked before creds are committed into the row.
+                                            let unique = if draft.selected_map == Some(i) {
+                                                draft.map_unique_creds
+                                            } else {
+                                                m.has_unique_creds()
+                                            };
+                                            let label = if unique {
+                                                format!("{}  →  {}  (unique creds)", m.drive, m.unc)
+                                            } else {
+                                                format!("{}  →  {}", m.drive, m.unc)
+                                            };
                                             if ui
                                                 .selectable_label(draft.selected_map == Some(i), label)
                                                 .clicked()
@@ -1120,7 +1199,9 @@ impl UflApp {
                                             }
                                         }
                                         if let Some(i) = clicked {
+                                            draft.commit_selected_map_creds();
                                             draft.selected_map = Some(i);
+                                            draft.load_selected_map_creds();
                                         }
                                     });
                                 ui.horizontal(|ui| {
@@ -1138,11 +1219,13 @@ impl UflApp {
                                         draft.try_add_drive_map();
                                     }
                                     if ui.button("Remove").clicked() {
+                                        draft.commit_selected_map_creds();
                                         if let Some(i) = draft.selected_map.take() {
                                             if i < draft.network_drive_maps.len() {
                                                 draft.network_drive_maps.remove(i);
                                             }
                                         }
+                                        draft.load_selected_map_creds();
                                     }
                                     if ui
                                         .button("Import from this PC")
@@ -1154,6 +1237,71 @@ impl UflApp {
                                         draft.import_local_drive_maps();
                                     }
                                 });
+                                if draft.selected_map.is_some() {
+                                    ui.add_space(4.0);
+                                    let mut unique = draft.map_unique_creds;
+                                    if ui
+                                        .checkbox(&mut unique, "Unique credentials")
+                                        .on_hover_text(
+                                            "Use a username/password for this share instead of the defaults",
+                                        )
+                                        .changed()
+                                    {
+                                        draft.map_unique_creds = unique;
+                                        if !unique {
+                                            draft.map_username_edit.clear();
+                                            draft.map_password_edit.clear();
+                                            draft.map_password_unchanged = None;
+                                            draft.map_password_visible = false;
+                                            if let Some(i) = draft.selected_map {
+                                                if let Some(map) =
+                                                    draft.network_drive_maps.get_mut(i)
+                                                {
+                                                    map.username.clear();
+                                                    map.password.clear();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if draft.map_unique_creds {
+                                        ui.label("Username (empty = interactive session user):");
+                                        ui.text_edit_singleline(&mut draft.map_username_edit);
+                                        ui.label("Password:");
+                                        ui.horizontal(|ui| {
+                                            let saved = draft.map_password_unchanged.is_some()
+                                                && draft.map_password_edit.is_empty();
+                                            if saved {
+                                                draft.map_password_visible = false;
+                                            }
+                                            let edit = egui::TextEdit::singleline(
+                                                &mut draft.map_password_edit,
+                                            )
+                                            .password(!draft.map_password_visible)
+                                            .desired_width(280.0);
+                                            ui.add(edit);
+                                            if saved {
+                                                ui.label("Saved (encrypted)").on_hover_text(
+                                                    "Leave blank to keep the current password, or type a new one to replace it",
+                                                );
+                                            } else {
+                                                let tip = if draft.map_password_visible {
+                                                    "Hide password"
+                                                } else {
+                                                    "Show password"
+                                                };
+                                                let label = if draft.map_password_visible {
+                                                    "Hide"
+                                                } else {
+                                                    "Show"
+                                                };
+                                                if ui.button(label).on_hover_text(tip).clicked() {
+                                                    draft.map_password_visible =
+                                                        !draft.map_password_visible;
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
                                 if !draft.map_import_status.is_empty() {
                                     ui.label(
                                         egui::RichText::new(&draft.map_import_status)
@@ -1162,9 +1310,9 @@ impl UflApp {
                                     );
                                 }
                                 ui.add_space(6.0);
-                                ui.label("Share username (empty = interactive session user):");
+                                ui.label("Default share username (empty = interactive session user):");
                                 ui.text_edit_singleline(&mut draft.network_share_username);
-                                ui.label("Share password:");
+                                ui.label("Default share password (reused by maps without unique credentials):");
                                 ui.horizontal(|ui| {
                                     // Saved/encrypted password is not loaded into this field; Show only applies to a newly typed value.
                                     let saved = draft.share_password_unchanged.is_some()

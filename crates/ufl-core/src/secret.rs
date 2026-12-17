@@ -97,23 +97,31 @@ pub fn open(stored: &str, key_path: &Path) -> Result<String, String> {
     String::from_utf8(plain).map_err(|e| format!("secret utf-8: {e}"))
 }
 
-/// Seal share username/password on a prefs clone for writing to disk.
+/// Seal share username/password (global + per-map) on a prefs clone for writing to disk.
 pub fn seal_share_creds(prefs: &mut crate::prefs::Prefs, prefs_dir: &Path) -> Result<(), String> {
     let key_path = share_key_path(prefs_dir);
     prefs.global_settings.network_share_username =
         seal(&prefs.global_settings.network_share_username, &key_path)?;
     prefs.global_settings.network_share_password =
         seal(&prefs.global_settings.network_share_password, &key_path)?;
+    for map in &mut prefs.global_settings.network_drive_maps {
+        map.username = seal(&map.username, &key_path)?;
+        map.password = seal(&map.password, &key_path)?;
+    }
     Ok(())
 }
 
-/// Decrypt share username/password after reading prefs from disk.
+/// Decrypt share username/password (global + per-map) after reading prefs from disk.
 pub fn open_share_creds(prefs: &mut crate::prefs::Prefs, prefs_dir: &Path) -> Result<(), String> {
     let key_path = share_key_path(prefs_dir);
     prefs.global_settings.network_share_username =
         open(&prefs.global_settings.network_share_username, &key_path)?;
     prefs.global_settings.network_share_password =
         open(&prefs.global_settings.network_share_password, &key_path)?;
+    for map in &mut prefs.global_settings.network_drive_maps {
+        map.username = open(&map.username, &key_path)?;
+        map.password = open(&map.password, &key_path)?;
+    }
     Ok(())
 }
 

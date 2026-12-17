@@ -141,6 +141,21 @@ pub struct NetworkDriveMap {
     /// UNC share path (e.g. `\\server\share`).
     #[serde(default)]
     pub unc: String,
+    /// Optional per-map username; empty reuses [`GlobalSettings::network_share_username`].
+    /// Sealed to disk as `ufl1:…` via [`crate::secret`]; plaintext in memory.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    /// Optional per-map password; empty reuses [`GlobalSettings::network_share_password`].
+    /// Sealed to disk as `ufl1:…` via [`crate::secret`]; plaintext in memory.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+}
+
+impl NetworkDriveMap {
+    /// True when this map overrides the default share username and/or password.
+    pub fn has_unique_creds(&self) -> bool {
+        !self.username.is_empty() || !self.password.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +312,7 @@ fn list_local_network_drive_maps_windows() -> Result<Vec<NetworkDriveMap>, Strin
         maps.push(NetworkDriveMap {
             drive,
             unc: unc.to_string(),
+            ..Default::default()
         });
     }
     maps.sort_by(|a, b| a.drive.cmp(&b.drive));
@@ -501,6 +517,8 @@ mod tests {
                 network_drive_maps: vec![NetworkDriveMap {
                     drive: "F:".into(),
                     unc: r"\\server\share".into(),
+                    username: "mapuser".into(),
+                    password: "mappass".into(),
                 }],
                 network_share_username: "shareuser".into(),
                 network_share_password: "sharepass".into(),
@@ -514,11 +532,15 @@ mod tests {
         // Share creds sealed; rest of JSON stays plain and editable.
         assert!(!on_disk.contains("\"networkShareUsername\": \"shareuser\""));
         assert!(!on_disk.contains("\"networkSharePassword\": \"sharepass\""));
+        assert!(!on_disk.contains("\"username\": \"mapuser\""));
+        assert!(!on_disk.contains("\"password\": \"mappass\""));
         assert!(on_disk.contains("ufl1:"));
         assert!(on_disk.contains("\"flamencoManagerUrl\""));
         let loaded = load_from_path(&dir.join("prefs.json"));
         assert_eq!(loaded, prefs);
         assert_eq!(loaded.global_settings.network_share_password, "sharepass");
+        assert_eq!(loaded.global_settings.network_drive_maps[0].username, "mapuser");
+        assert_eq!(loaded.global_settings.network_drive_maps[0].password, "mappass");
         // Second save creates .bak
         save_to_dir(&loaded, &dir).expect("save again");
         assert!(dir.join("prefs.json.bak").is_file());

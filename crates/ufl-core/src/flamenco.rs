@@ -181,6 +181,8 @@ fn resolve_drive_maps(global: &GlobalSettings) -> Vec<NetworkDriveMap> {
             Some(NetworkDriveMap {
                 drive,
                 unc: unc.to_string(),
+                username: m.username.clone(),
+                password: m.password.clone(),
             })
         })
         .collect()
@@ -294,10 +296,13 @@ try {{
                 continue
             }}
             Write-UflLog ("Mapping $drive -> $unc")
-            if ([string]::IsNullOrWhiteSpace($shareUser)) {{
+            # Empty per-map User/Pass reuse the global share credentials.
+            $mapUser = if ([string]::IsNullOrWhiteSpace([string]$map.User)) {{ $shareUser }} else {{ [string]$map.User }}
+            $mapPass = if ([string]::IsNullOrWhiteSpace([string]$map.Pass)) {{ $sharePass }} else {{ [string]$map.Pass }}
+            if ([string]::IsNullOrWhiteSpace($mapUser)) {{
                 $mapResult = Invoke-NetUseTimed ("net use `"$drive`" `"$unc`" /persistent:no")
             }} else {{
-                $mapResult = Invoke-NetUseTimed ("net use `"$drive`" `"$unc`" /persistent:no /user:`"$shareUser`" `"$sharePass`"")
+                $mapResult = Invoke-NetUseTimed ("net use `"$drive`" `"$unc`" /persistent:no /user:`"$mapUser`" `"$mapPass`"")
                 # 1219 = same server already connected under another user; retry with session creds.
                 if ($mapResult.Code -ne 0 -and ("$($mapResult.Output)" -match '1219')) {{
                     Write-UflLog ("net use /user hit 1219 for $drive; retrying without explicit credentials.")
@@ -341,7 +346,7 @@ catch {{
     )
 }
 
-/// PowerShell array of `@{ Drive = 'F:'; Unc = '\\server\share' }` hashtables.
+/// PowerShell array of `@{ Drive = 'F:'; Unc = '\\server\share'; User = ''; Pass = '' }` hashtables.
 fn ps_drive_maps_array(maps: &[NetworkDriveMap]) -> String {
     if maps.is_empty() {
         return "@()".to_string();
@@ -350,9 +355,11 @@ fn ps_drive_maps_array(maps: &[NetworkDriveMap]) -> String {
         .iter()
         .map(|m| {
             format!(
-                "@{{ Drive = {}; Unc = {} }}",
+                "@{{ Drive = {}; Unc = {}; User = {}; Pass = {} }}",
                 ps_single_quoted(&m.drive),
-                ps_single_quoted(&m.unc)
+                ps_single_quoted(&m.unc),
+                ps_single_quoted(&m.username),
+                ps_single_quoted(&m.password)
             )
         })
         .collect::<Vec<_>>()
@@ -453,6 +460,7 @@ mod tests {
             network_drive_maps: vec![NetworkDriveMap {
                 drive: "F:".into(),
                 unc: r"\\fileserver\share".into(),
+                ..Default::default()
             }],
             network_share_username: "farm".into(),
             network_share_password: "secret".into(),
@@ -465,6 +473,10 @@ mod tests {
         let script = build_payload(&sample_worker(), &sample_global()).expect("payload");
         assert!(script.contains("Drive = 'F:'"));
         assert!(script.contains(r"\\fileserver\share") || script.contains("\\\\fileserver\\share"));
+        assert!(script.contains("User = ''"));
+        assert!(script.contains("Pass = ''"));
+        assert!(script.contains("$mapUser"));
+        assert!(script.contains("$mapPass"));
         assert!(script.contains("/user:"));
         assert!(script.contains("flamenco-worker.exe"));
         assert!(script.contains("Set-Location"));
@@ -482,6 +494,18 @@ mod tests {
         assert!(script.contains("-NoNewWindow"));
         assert!(!script.contains("Error: net use failed"));
         assert!(!script.contains("192.168."));
+    }
+
+    #[test]
+    fn payload_embeds_per_map_creds_when_set() {
+        let mut global = sample_global();
+        global.network_drive_maps[0].username = "map-user".into();
+        global.network_drive_maps[0].password = "map-secret".into();
+        let script = build_payload(&sample_worker(), &global).expect("payload");
+        assert!(script.contains("User = 'map-user'"));
+        assert!(script.contains("Pass = 'map-secret'"));
+        assert!(script.contains("$mapUser"));
+        assert!(script.contains("$mapPass"));
     }
 
     #[test]
