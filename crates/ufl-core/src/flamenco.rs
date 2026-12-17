@@ -236,6 +236,8 @@ fn ps_worker_path_expr(path: &str) -> String {
     }
 }
 
+const FLAMENCO_PAYLOAD_PS1: &str = include_str!("../scripts/flamenco_payload.ps1");
+
 fn render_payload(resolved: &FlamencoResolved) -> String {
     let maps_ps = ps_drive_maps_array(&resolved.network_drive_maps);
     let share_user = ps_single_quoted(&resolved.network_share_username);
@@ -244,105 +246,16 @@ fn render_payload(resolved: &FlamencoResolved) -> String {
     let exe = resolved.worker_exe.replace('\'', "''");
     let exe_literal = ps_single_quoted(&resolved.worker_exe);
 
-    format!(
-        r#"
-$ProgressPreference = 'SilentlyContinue'
-$ErrorActionPreference = 'Stop'
-$PSNativeCommandUseErrorActionPreference = $false
-
-# Controller holds worker.log open; AppendAllText(FileShare.Read) fails; use ReadWrite share.
-$uflLog = Join-Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'logs') 'worker.log'
-function Write-UflLog([string]$Message) {{
-    $line = '[FLAMENCO {{0}}] {{1}}' -f (Get-Date).ToUniversalTime().ToString('u'), $Message
-    try {{
-        $fs = [IO.FileStream]::new($uflLog, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
-        $sw = [IO.StreamWriter]::new($fs, [Text.UTF8Encoding]::new($false))
-        $sw.WriteLine($line)
-        $sw.Dispose()
-    }} catch {{}}
-    Write-Host $line
-}}
-
-Write-UflLog 'Payload script starting...'
-try {{
-    $driveMaps = {maps_ps}
-    $shareUser = {share_user}
-    $sharePass = {share_pass}
-    # Empty maps: leave the interactive session's letter drives alone (Flamenco jobs need them).
-    if ($driveMaps.Count -eq 0) {{
-        Write-UflLog 'Leaving existing network drive maps intact (no global drive maps configured).'
-    }} else {{
-        # Soft-fail + 5s cap: bad creds otherwise block ~15s+ each and Start feels hung.
-        function Invoke-NetUseTimed([string]$ArgsLine, [int]$TimeoutMs = 5000) {{
-            $outFile = Join-Path $env:TEMP ('ufl-netuse-' + [guid]::NewGuid().ToString() + '.txt')
-            $errFile = Join-Path $env:TEMP ('ufl-netuse-err-' + [guid]::NewGuid().ToString() + '.txt')
-            $p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList @('/c', $ArgsLine) -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
-            if (-not $p.WaitForExit($TimeoutMs)) {{
-                try {{ $p.Kill() }} catch {{}}
-                Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
-                return [pscustomobject]@{{ Code = 1460; Output = 'net use timed out' }}
-            }}
-            $text = ((Get-Content -LiteralPath $outFile -Raw -EA SilentlyContinue) + (Get-Content -LiteralPath $errFile -Raw -EA SilentlyContinue)).Trim()
-            Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
-            return [pscustomobject]@{{ Code = [int]$p.ExitCode; Output = $text }}
-        }}
-        Write-UflLog ('Applying {{0}} global drive map(s)...' -f $driveMaps.Count)
-        foreach ($map in $driveMaps) {{
-            $drive = [string]$map.Drive
-            $unc = [string]$map.Unc
-            # Never delete-then-remap when the letter already works; that causes 1219 and leaves F: dead.
-            if (Test-Path -LiteralPath "$drive\") {{
-                Write-UflLog ("Drive $drive already available; leaving interactive/session map as-is.")
-                continue
-            }}
-            Write-UflLog ("Mapping $drive -> $unc")
-            # Empty per-map User/Pass reuse the global share credentials.
-            $mapUser = if ([string]::IsNullOrWhiteSpace([string]$map.User)) {{ $shareUser }} else {{ [string]$map.User }}
-            $mapPass = if ([string]::IsNullOrWhiteSpace([string]$map.Pass)) {{ $sharePass }} else {{ [string]$map.Pass }}
-            if ([string]::IsNullOrWhiteSpace($mapUser)) {{
-                $mapResult = Invoke-NetUseTimed ("net use `"$drive`" `"$unc`" /persistent:no")
-            }} else {{
-                $mapResult = Invoke-NetUseTimed ("net use `"$drive`" `"$unc`" /persistent:no /user:`"$mapUser`" `"$mapPass`"")
-                # 1219 = same server already connected under another user; retry with session creds.
-                if ($mapResult.Code -ne 0 -and ("$($mapResult.Output)" -match '1219')) {{
-                    Write-UflLog ("net use /user hit 1219 for $drive; retrying without explicit credentials.")
-                    $mapResult = Invoke-NetUseTimed ("net use `"$drive`" `"$unc`" /persistent:no")
-                }}
-            }}
-            if ($mapResult.Code -ne 0) {{
-                if (Test-Path -LiteralPath "$drive\") {{
-                    Write-UflLog ("Warn: net use failed for $drive ($($mapResult.Code)); letter still reachable, continuing. $($mapResult.Output)")
-                }} else {{
-                    Write-UflLog ("Warn: net use failed for $drive ($($mapResult.Code)); continuing without it. $($mapResult.Output)")
-                }}
-                continue
-            }}
-            Write-UflLog ("Mapped $drive -> $unc")
-        }}
-    }}
-
-    $workerPath = {worker_path_expr}
-    New-Item -ItemType Directory -Path $workerPath -Force | Out-Null
-    Set-Location $workerPath
-    $exePath = Join-Path $workerPath {exe_literal}
-    if (-not (Test-Path -LiteralPath $exePath)) {{
-        Write-UflLog ("Error: {exe} not found in $workerPath")
-        exit 1
-    }}
-    Write-UflLog ("Starting {exe} in $workerPath")
-    # Start-Process -NoNewWindow -Wait: stable under ssh -t (plain `&` exited immediately on some hosts).
-    # Orphans on hard ssh kill are handled by Stop: remote taskkill + cred sign-off before local ssh teardown.
-    $workerProcess = Start-Process -FilePath $exePath -WorkingDirectory $workerPath -NoNewWindow -PassThru -Wait
-    $exitCode = $workerProcess.ExitCode
-    Write-UflLog ("Flamenco worker exited with code $exitCode")
-    exit $exitCode
-}}
-catch {{
-    Write-UflLog ('Error: {{0}}' -f $_.Exception.Message)
-    Write-UflLog ('Stack: {{0}}' -f $_.ScriptStackTrace)
-    exit 1
-}}
-"#
+    crate::ps_templates::fill(
+        FLAMENCO_PAYLOAD_PS1,
+        &[
+            ("DRIVE_MAPS", &maps_ps),
+            ("SHARE_USER", &share_user),
+            ("SHARE_PASS", &share_pass),
+            ("WORKER_PATH_EXPR", &worker_path_expr),
+            ("WORKER_EXE_LITERAL", &exe_literal),
+            ("WORKER_EXE", &exe),
+        ],
     )
 }
 

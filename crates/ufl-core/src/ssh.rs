@@ -10,8 +10,13 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use base64::Engine;
 use crate::prefs::WorkerConfig;
+use crate::ps_templates;
+pub use crate::ps_templates::encode_powershell_unicode_base64;
+
+const SSH_STDIN_WRAPPER_PS1: &str = include_str!("../scripts/ssh_stdin_wrapper.ps1");
+const SSH_SESSION_WRAPPER_PS1: &str = include_str!("../scripts/ssh_session_wrapper.ps1");
+const LOCALAPPDATA_PATH_PS1: &str = include_str!("../scripts/localappdata_path.ps1");
 
 /// Parsed SSH target from `WorkerConfig.ssh.host` + `ssh.args`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,19 +255,8 @@ impl SshClient {
         let mut args = Self::build_ssh_args(&parts, interactive);
         // Wrapper must stay small (EncodedCommand / argv limits). Script body rides on stdin.
         // UTF-8 *without* BOM; a BOM makes `& $p` treat ﻿# as a command name and fail.
-        const WRAPPER: &str = concat!(
-            "$ProgressPreference='SilentlyContinue'; ",
-            "$p=Join-Path ([IO.Path]::GetTempPath()) ('ufl-ssh-'+[guid]::NewGuid().ToString()+'.ps1'); ",
-            "try { ",
-            "$t=[Console]::In.ReadToEnd(); ",
-            "[IO.File]::WriteAllText($p,$t,[Text.UTF8Encoding]::new($false)); ",
-            "& $p; ",
-            "if (-not $?) { exit 1 } ",
-            "} finally { ",
-            "Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue ",
-            "}"
-        );
-        let encoded = encode_powershell_unicode_base64(WRAPPER);
+        let wrapper = ps_templates::minify_for_encoded_command(SSH_STDIN_WRAPPER_PS1);
+        let encoded = encode_powershell_unicode_base64(&wrapper);
         args.push(format!(
             "powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand {encoded}"
         ));
@@ -322,9 +316,8 @@ impl SshClient {
             }
         }
 
-        let script_block =
-            "$ProgressPreference='SilentlyContinue'; [Environment]::GetFolderPath('LocalApplicationData')";
-        let encoded = encode_powershell_unicode_base64(script_block);
+        let script_block = ps_templates::minify_for_encoded_command(LOCALAPPDATA_PATH_PS1);
+        let encoded = encode_powershell_unicode_base64(&script_block);
         let remote_cmd = format!(
             "powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand {encoded}"
         );
@@ -400,23 +393,8 @@ impl SshClient {
         parts.request_pty = true;
         let mut args = Self::build_ssh_args(&parts, true);
         // Read lines until sentinel (not ReadToEnd) so the SSH stdin pipe stays open for Ctrl+C.
-        const WRAPPER: &str = concat!(
-            "$ProgressPreference='SilentlyContinue'; ",
-            "$p=Join-Path ([IO.Path]::GetTempPath()) ('ufl-sess-'+[guid]::NewGuid().ToString()+'.ps1'); ",
-            "try { ",
-            "$sb=New-Object System.Text.StringBuilder; ",
-            "while ($null -ne ($line=[Console]::In.ReadLine())) { ",
-            "if ($line -eq '__UFL_SCRIPT_END__') { break }; ",
-            "[void]$sb.AppendLine($line) ",
-            "}; ",
-            "[IO.File]::WriteAllText($p,$sb.ToString(),[Text.UTF8Encoding]::new($false)); ",
-            "& $p; ",
-            "exit $LASTEXITCODE ",
-            "} finally { ",
-            "Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue ",
-            "}"
-        );
-        let encoded = encode_powershell_unicode_base64(WRAPPER);
+        let wrapper = ps_templates::minify_for_encoded_command(SSH_SESSION_WRAPPER_PS1);
+        let encoded = encode_powershell_unicode_base64(&wrapper);
         // Interactive session (not -NonInteractive): ConPTY so remote Ctrl+C reaches Flamenco.
         args.push(format!(
             "powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}"
@@ -590,15 +568,6 @@ fn parse_uname_os(uname: &str) -> Option<RemoteOs> {
     None
 }
 
-/// UTF-16LE + Base64 for PowerShell `-EncodedCommand` (Avalonia `Encoding.Unicode`).
-pub fn encode_powershell_unicode_base64(script: &str) -> String {
-    let bytes: Vec<u8> = script
-        .encode_utf16()
-        .flat_map(|u| u.to_le_bytes())
-        .collect();
-    base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-
 fn run_capture(
     exe: &str,
     args: &[String],
@@ -691,6 +660,7 @@ fn strip_powershell_clixml(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
 
     #[test]
     fn parse_host_port_and_identity() {

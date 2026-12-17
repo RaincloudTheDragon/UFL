@@ -271,10 +271,9 @@ fn list_local_network_drive_maps_windows() -> Result<Vec<NetworkDriveMap>, Strin
     }
 
     // Force a JSON array even for 0/1 results (ConvertTo-Json alone returns an object for one row).
-    const PS: &str = concat!(
-        "$m = @(Get-CimInstance Win32_MappedLogicalDisk | Where-Object { $_.ProviderName }); ",
-        "ConvertTo-Json -Compress -InputObject @($m | Select-Object DeviceID, ProviderName)"
-    );
+    const LIST_MAPPED_DRIVES_PS1: &str = include_str!("../scripts/list_mapped_drives.ps1");
+    let script = crate::ps_templates::minify_for_encoded_command(LIST_MAPPED_DRIVES_PS1);
+    let encoded = crate::ps_templates::encode_powershell_unicode_base64(&script);
     let output = Command::new("powershell")
         .args([
             "-NoLogo",
@@ -282,8 +281,8 @@ fn list_local_network_drive_maps_windows() -> Result<Vec<NetworkDriveMap>, Strin
             "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
-            "-Command",
-            PS,
+            "-EncodedCommand",
+            &encoded,
         ])
         .output()
         .map_err(|e| format!("run powershell for mapped drives: {e}"))?;
