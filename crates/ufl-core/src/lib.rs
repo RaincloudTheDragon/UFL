@@ -4,6 +4,7 @@ pub mod flamenco;
 pub mod flamenco_deploy;
 pub mod prefs;
 pub mod ps_templates;
+pub mod secret;
 pub mod sheepit;
 pub mod ssh;
 pub mod worker;

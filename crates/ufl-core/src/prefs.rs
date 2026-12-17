@@ -172,9 +172,10 @@ pub struct GlobalSettings {
     #[serde(default)]
     pub network_drive_maps: Vec<NetworkDriveMap>,
     /// Share username for `net use /user:` (empty = map as the interactive session user).
+    /// Sealed to disk as `ufl1:…` via [`crate::secret`]; plaintext in memory.
     #[serde(default)]
     pub network_share_username: String,
-    /// Share password for `net use` (plaintext prefs, same pattern as SheepIt render key).
+    /// Share password for `net use`. Sealed to disk as `ufl1:…`; plaintext in memory.
     #[serde(default)]
     pub network_share_password: String,
 }
@@ -271,7 +272,17 @@ pub fn load() -> Prefs {
 pub fn load_from_path(path: &Path) -> Prefs {
     match fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<Prefs>(&text) {
-            Ok(p) => p,
+            Ok(mut p) => {
+                // Share creds are sealed on disk; open into plaintext for the rest of the app.
+                if let Some(dir) = path.parent() {
+                    if let Err(e) = crate::secret::open_share_creds(&mut p, dir) {
+                        eprintln!(
+                            "UFL: could not decrypt share credentials ({e}); leaving sealed values as-is"
+                        );
+                    }
+                }
+                p
+            }
             Err(e) => {
                 let bad = path.with_extension("json.bad");
                 let _ = fs::copy(path, &bad);
@@ -297,6 +308,8 @@ pub fn save(prefs: &Prefs) -> Result<(), String> {
 }
 
 /// Save prefs into an explicit config directory (tests).
+///
+/// Seals share username/password into the on-disk JSON only; `prefs` in memory stays plaintext.
 pub fn save_to_dir(prefs: &Prefs, dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("create prefs dir: {e}"))?;
     let path = dir.join("prefs.json");
@@ -304,7 +317,9 @@ pub fn save_to_dir(prefs: &Prefs, dir: &Path) -> Result<(), String> {
         let bak = dir.join("prefs.json.bak");
         let _ = fs::copy(&path, &bak);
     }
-    let text = serde_json::to_string_pretty(prefs).map_err(|e| format!("serialize prefs: {e}"))?;
+    let mut disk = prefs.clone();
+    crate::secret::seal_share_creds(&mut disk, dir)?;
+    let text = serde_json::to_string_pretty(&disk).map_err(|e| format!("serialize prefs: {e}"))?;
     let tmp = dir.join("prefs.json.tmp");
     fs::write(&tmp, &text).map_err(|e| format!("write prefs tmp: {e}"))?;
     fs::rename(&tmp, &path).map_err(|e| format!("replace prefs.json: {e}"))?;
@@ -384,11 +399,41 @@ mod tests {
             verbose: false,
         };
         save_to_dir(&prefs, &dir).expect("save");
+        let on_disk = fs::read_to_string(dir.join("prefs.json")).expect("read disk");
+        // Share creds sealed; rest of JSON stays plain and editable.
+        assert!(!on_disk.contains("\"networkShareUsername\": \"shareuser\""));
+        assert!(!on_disk.contains("\"networkSharePassword\": \"sharepass\""));
+        assert!(on_disk.contains("ufl1:"));
+        assert!(on_disk.contains("\"flamencoManagerUrl\""));
         let loaded = load_from_path(&dir.join("prefs.json"));
         assert_eq!(loaded, prefs);
+        assert_eq!(loaded.global_settings.network_share_password, "sharepass");
         // Second save creates .bak
         save_to_dir(&loaded, &dir).expect("save again");
         assert!(dir.join("prefs.json.bak").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_share_password_still_loads() {
+        let dir = temp_config_dir();
+        let json = r#"{
+            "workers": [],
+            "globalSettings": {
+                "networkShareUsername": "plainuser",
+                "networkSharePassword": "plainpass"
+            }
+        }"#;
+        fs::write(dir.join("prefs.json"), json).expect("write");
+        let loaded = load_from_path(&dir.join("prefs.json"));
+        assert_eq!(loaded.global_settings.network_share_username, "plainuser");
+        assert_eq!(loaded.global_settings.network_share_password, "plainpass");
+        save_to_dir(&loaded, &dir).expect("re-save seals");
+        let on_disk = fs::read_to_string(dir.join("prefs.json")).expect("read");
+        assert!(on_disk.contains("ufl1:"));
+        assert!(!on_disk.contains("plainpass"));
+        let again = load_from_path(&dir.join("prefs.json"));
+        assert_eq!(again.global_settings.network_share_password, "plainpass");
         let _ = fs::remove_dir_all(&dir);
     }
 
