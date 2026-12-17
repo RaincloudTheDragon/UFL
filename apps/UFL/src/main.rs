@@ -432,7 +432,10 @@ struct SettingsDraft {
     /// Status from "Import from this PC" (cleared on next successful import or add).
     map_import_status: String,
     network_share_username: String,
+    /// Editable share password. Empty + [`Self::share_password_unchanged`] means keep the saved value.
     network_share_password: String,
+    /// When set, a sealed password already exists; blank field keeps it and Show is disabled until the user types a replacement.
+    share_password_unchanged: Option<String>,
     share_password_visible: bool,
     /// Ctrl+J session log keeps progress chatter when true.
     verbose: bool,
@@ -459,13 +462,28 @@ impl SettingsDraft {
             selected_map: None,
             map_import_status: String::new(),
             network_share_username: prefs.global_settings.network_share_username.clone(),
-            network_share_password: prefs.global_settings.network_share_password.clone(),
+            // Saved share passwords stay sealed on disk; do not put plaintext in a Show-able field.
+            network_share_password: String::new(),
+            share_password_unchanged: {
+                let p = &prefs.global_settings.network_share_password;
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(p.clone())
+                }
+            },
             share_password_visible: false,
             verbose: prefs.verbose,
         }
     }
 
     fn into_global_settings(&self) -> GlobalSettings {
+        // Blank field keeps the previously saved password; typed text replaces it.
+        let network_share_password = if self.network_share_password.is_empty() {
+            self.share_password_unchanged.clone().unwrap_or_default()
+        } else {
+            self.network_share_password.clone()
+        };
         GlobalSettings {
             sheepit_jar_urls: lines_to_list(&self.jar_urls_edit),
             sheep_it_username: self.sheep_it_username.clone(),
@@ -477,7 +495,7 @@ impl SettingsDraft {
             flamenco_task_types: self.flamenco_task_types.clone(),
             network_drive_maps: self.network_drive_maps.clone(),
             network_share_username: self.network_share_username.clone(),
-            network_share_password: self.network_share_password.clone(),
+            network_share_password,
         }
     }
 
@@ -1148,24 +1166,38 @@ impl UflApp {
                                 ui.text_edit_singleline(&mut draft.network_share_username);
                                 ui.label("Share password:");
                                 ui.horizontal(|ui| {
+                                    // Saved/encrypted password is not loaded into this field; Show only applies to a newly typed value.
+                                    let saved = draft.share_password_unchanged.is_some()
+                                        && draft.network_share_password.is_empty();
+                                    if saved {
+                                        draft.share_password_visible = false;
+                                    }
                                     let edit = egui::TextEdit::singleline(
                                         &mut draft.network_share_password,
                                     )
                                     .password(!draft.share_password_visible)
                                     .desired_width(280.0);
                                     ui.add(edit);
-                                    let tip = if draft.share_password_visible {
-                                        "Hide password"
+                                    if saved {
+                                        // Normal label (not TextEdit hint_text) so it stays readable on dark theme.
+                                        ui.label("Saved (encrypted)").on_hover_text(
+                                            "Leave blank to keep the current password, or type a new one to replace it",
+                                        );
                                     } else {
-                                        "Show password"
-                                    };
-                                    let label = if draft.share_password_visible {
-                                        "Hide"
-                                    } else {
-                                        "Show"
-                                    };
-                                    if ui.button(label).on_hover_text(tip).clicked() {
-                                        draft.share_password_visible = !draft.share_password_visible;
+                                        let tip = if draft.share_password_visible {
+                                            "Hide password"
+                                        } else {
+                                            "Show password"
+                                        };
+                                        let label = if draft.share_password_visible {
+                                            "Hide"
+                                        } else {
+                                            "Show"
+                                        };
+                                        if ui.button(label).on_hover_text(tip).clicked() {
+                                            draft.share_password_visible =
+                                                !draft.share_password_visible;
+                                        }
                                     }
                                 });
                             }
