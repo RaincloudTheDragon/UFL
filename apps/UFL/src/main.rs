@@ -52,7 +52,13 @@ fn log_stderr(kind: &str, msg: &str) {
 /// Heuristic for status / log coloring (mirrors GigaMux session line rules, UFL-tuned).
 fn status_looks_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("fail")
+    // Batch summaries say "0 failed" on success; that must not paint red.
+    let looks_fail = if lower.contains("0 failed") {
+        lower.contains("failed to") || lower.contains("failure")
+    } else {
+        lower.contains("fail")
+    };
+    looks_fail
         || lower.contains("error")
         || lower.contains("unable")
         || lower.contains("empty")
@@ -100,6 +106,7 @@ fn log_line_color(line: &str) -> egui::Color32 {
         || lower.contains("revived")
         || lower.contains("saved")
         || lower.contains("added worker")
+        || (lower.contains(" finished:") && lower.contains(" ok") && !lower.contains("failed to"))
     {
         egui::Color32::from_rgb(90, 200, 120)
     } else if lower.contains("starting")
@@ -1411,10 +1418,14 @@ impl UflApp {
                     let ok = ok_count.load(Ordering::Relaxed);
                     let fail = fail_count.load(Ordering::Relaxed);
                     let summary = if count > 1 {
-                        Some(format!(
-                            "{} finished: {ok} ok, {fail} failed ({count} workers).",
-                            op.done_verb()
-                        ))
+                        Some(if fail == 0 {
+                            format!("{} finished: {ok} ok ({count} workers).", op.done_verb())
+                        } else {
+                            format!(
+                                "{} finished: {ok} ok, {fail} failed ({count} workers).",
+                                op.done_verb()
+                            )
+                        })
                     } else {
                         None
                     };
