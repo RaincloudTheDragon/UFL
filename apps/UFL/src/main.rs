@@ -2535,51 +2535,50 @@ impl UflApp {
         }
     }
 
-    /// Manager setstatus while sessions live, then detach wait+kill (or sync fallback). Keeps UI short.
+    /// Full Stop sequence per live session (same as toolbar Stop) so remote flamenco-worker is killed.
+    ///
+    /// Previously only posted Manager offline + killed local SSH PIDs, which could leave Windows workers running until a later deploy force-kill.
     fn stop_session_workers_on_exit(&mut self) {
         if self.sessions.is_empty() {
             return;
         }
         let n = self.sessions.len();
-        ufl_core::log::plain(format!("exit: signing off {n} worker(s)..."));
-        let manager_url = self
-            .prefs
-            .global_settings
-            .flamenco_manager_url
-            .trim()
-            .to_string();
-        let mut names = Vec::new();
-        let mut sessions = Vec::new();
-        for ((name, kind), session) in self.sessions.drain() {
-            if kind == WorkerKind::Flamenco {
-                names.push(name);
-            }
-            sessions.push(session);
-        }
-        let pids: Vec<u32> = sessions.iter().map(|s| s.pid()).collect();
+        ufl_core::log::plain(format!("exit: stopping {n} worker(s) (full Stop sequence)..."));
+        let global = self.prefs.global_settings.clone();
+        let workers = self.prefs.workers.clone();
+        let drained: Vec<((String, WorkerKind), WorkerSession)> =
+            self.sessions.drain().collect();
 
-        // Critical: request offline WHILE ssh/flamenco are still connected (IPv4-forced).
-        match worker::batch_setstatus_offline(&manager_url, &names) {
-            Ok(()) => ufl_core::log::plain("exit: Manager setstatus offline issued"),
-            Err(e) => ufl_core::log::plain(format!("exit: setstatus: {e}")),
-        }
-
-        match worker::spawn_exit_cleanup(&manager_url, &names, &pids) {
-            Ok(()) => {
-                ufl_core::log::plain("exit: cleanup helper started");
-                for session in sessions {
-                    let _ = session.into_pid();
-                }
-            }
-            Err(e) => {
-                ufl_core::log::plain(format!(
-                    "exit: helper spawn failed ({e}); waiting then killing locally"
-                ));
-                thread::sleep(std::time::Duration::from_secs(8));
-                for mut session in sessions {
+        // Parallel per host; same work as toolbar Stop, but exit must not serialize every poll.
+        let mut handles = Vec::with_capacity(drained.len());
+        for ((name, kind), session) in drained {
+            let global = global.clone();
+            let worker = workers.iter().find(|w| w.name == name).cloned();
+            handles.push(thread::spawn(move || {
+                let ssh = SshClient::new();
+                let Some(worker) = worker else {
+                    ufl_core::log::plain(format!(
+                        "exit: no prefs for '{name}'; killing local ssh only"
+                    ));
+                    let mut session = session;
                     let _ = session.kill();
+                    return;
+                };
+                match worker::stop_worker(&ssh, &worker, &global, kind, Some(session)) {
+                    Ok(()) => ufl_core::log::plain(format!(
+                        "exit: '{}' ({}) stopped",
+                        worker.name,
+                        kind.display_name()
+                    )),
+                    Err(e) => ufl_core::log::plain(format!(
+                        "exit: '{}' stop incomplete: {e}",
+                        worker.name
+                    )),
                 }
-            }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
         }
     }
 }

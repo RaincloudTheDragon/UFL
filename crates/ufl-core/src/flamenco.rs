@@ -4,6 +4,8 @@
 //! cds to the resolved remote install dir, and runs the worker executable.
 //! Per-worker YAML (`task_types`) is owned by UFL until Flamenco Worker API lands.
 
+use std::net::ToSocketAddrs;
+
 use crate::prefs::{FlamencoConfig, GlobalSettings, NetworkDriveMap, WorkerConfig};
 use crate::ssh::RemoteOs;
 
@@ -177,14 +179,63 @@ pub fn resolve_exe_for_os(global: &GlobalSettings, os: RemoteOs) -> String {
 
 fn resolve_manager_url(flamenco: &FlamencoConfig, global: &GlobalSettings) -> String {
     let override_url = flamenco.manager_url.trim();
-    if !override_url.is_empty() {
-        return override_url.trim_end_matches('/').to_string();
+    let raw = if !override_url.is_empty() {
+        override_url.trim_end_matches('/').to_string()
+    } else {
+        global
+            .flamenco_manager_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string()
+    };
+    // Bake an IPv4 literal into deployed YAML / sign-off so workers that cannot resolve the Manager hostname still reach it.
+    manager_url_prefer_ipv4(&raw)
+}
+
+/// Rewrite `http(s)://hostname:port` to an IPv4 literal resolved on the control PC.
+///
+/// Worker hosts often resolve Manager hostnames to loopback or Tailscale addresses that do not serve :8080. (I've never gotten UPnP working with Flamenco, also hostnames often don't resolve at all on LAN unless the host is explicitly listed in the system's hosts file.)
+/// Leaving an already-literal IPv4 (or unresolvable host) unchanged.
+pub fn manager_url_prefer_ipv4(raw: &str) -> String {
+    let raw = raw.trim().trim_end_matches('/');
+    if raw.is_empty() {
+        return String::new();
     }
-    global
-        .flamenco_manager_url
-        .trim()
-        .trim_end_matches('/')
-        .to_string()
+    let (scheme, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return raw.to_string();
+    };
+    // Split host[:port][/path…]; Manager URLs are normally host:port with no path.
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return raw.to_string();
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
+        _ => (authority, None),
+    };
+    // Already an IPv4 literal; keep as-is.
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return raw.to_string();
+    }
+    let port_num: u16 = port.and_then(|p| p.parse().ok()).unwrap_or(80);
+    let Ok(mut addrs) = (host, port_num).to_socket_addrs() else {
+        return raw.to_string();
+    };
+    let Some(v4) = addrs.find(|a| a.is_ipv4()) else {
+        return raw.to_string();
+    };
+    let ip = v4.ip();
+    match port {
+        Some(p) => format!("{scheme}://{ip}:{p}{path}"),
+        None => format!("{scheme}://{ip}{path}"),
+    }
 }
 
 /// Per-worker `task_types` when non-empty; otherwise global defaults.
@@ -260,15 +311,23 @@ pub fn build_payload_for_os(
     global: &GlobalSettings,
     os: RemoteOs,
 ) -> Result<String, FlamencoError> {
-    let resolved = FlamencoResolved::from_prefs_with_os(worker, global, os)?;
+    let mut resolved = FlamencoResolved::from_prefs_with_os(worker, global, os)?;
+    // `net use` / cmd.exe drive maps are Windows-only; on Linux they delay/fail Start.
+    if os == RemoteOs::Linux {
+        resolved.network_drive_maps.clear();
+    }
     Ok(render_payload(&resolved))
 }
 
 /// PowerShell expression that evaluates to the remote install directory.
+///
+/// Uses `GetFolderPath('LocalApplicationData')`; `$env:LOCALAPPDATA` is empty on Linux pwsh.
 fn ps_worker_path_expr(path: &str) -> String {
     if let Some(rel) = localappdata_relative(path) {
         let rel_lit = ps_single_quoted(rel);
-        format!("(Join-Path $env:LOCALAPPDATA {rel_lit})")
+        format!(
+            "(Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) {rel_lit})"
+        )
     } else {
         ps_single_quoted(path)
     }
@@ -568,7 +627,8 @@ mod tests {
             Some(r"UFL\Flamenco")
         );
         let script = build_payload(&sample_worker(), &global).expect("payload");
-        assert!(script.contains("$env:LOCALAPPDATA"));
+        assert!(script.contains("GetFolderPath('LocalApplicationData')"));
+        assert!(!script.contains("$env:LOCALAPPDATA"));
         assert!(
             script.contains("UFL\\Flamenco")
                 || script.contains(r"UFL\Flamenco")
@@ -607,6 +667,17 @@ mod tests {
     }
 
     #[test]
+    fn linux_payload_skips_drive_maps() {
+        let script =
+            build_payload_for_os(&sample_worker(), &sample_global(), RemoteOs::Linux).expect("ok");
+        assert!(script.contains("Leaving existing network drive maps intact"));
+        assert!(!script.contains("Drive = 'F:'"));
+        assert!(script.contains("flamenco-worker"));
+        assert!(!script.contains("flamenco-worker.exe"));
+        assert!(script.contains("chmod +x"));
+    }
+
+    #[test]
     fn resolve_exe_strips_exe_for_linux() {
         let mut global = sample_global();
         assert_eq!(
@@ -636,6 +707,23 @@ mod tests {
         assert!(yaml.contains("manager_url: http://manager:8080\n"));
         assert!(yaml.contains("task_types:\n  - misc\n  - nvenc\n"));
         assert!(yaml.contains("restart_exit_code: 47\n"));
+    }
+
+    #[test]
+    fn manager_url_prefer_ipv4_keeps_literal_and_rewrites_host() {
+        assert_eq!(
+            manager_url_prefer_ipv4("http://10.0.0.1:8080/"),
+            "http://10.0.0.1:8080"
+        );
+        // Resolvable hostnames become an IPv4 literal when DNS returns one; otherwise unchanged.
+        let got = manager_url_prefer_ipv4("http://localhost:8080/");
+        assert!(
+            got.starts_with("http://127.") || got == "http://localhost:8080",
+            "unexpected rewrite: {got}"
+        );
+        // Unresolvable hostnames stay unchanged (unit-test environments without that DNS).
+        let kept = manager_url_prefer_ipv4("http://ufl-no-such-manager-host.invalid:8080");
+        assert_eq!(kept, "http://ufl-no-such-manager-host.invalid:8080");
     }
 
     #[test]

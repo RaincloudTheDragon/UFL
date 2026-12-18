@@ -269,6 +269,27 @@ pub fn ensure_binary_deploy_source(global: &GlobalSettings) -> Result<(), Flamen
     local_exe_path(global, RemoteOs::Windows).map(|_| ())
 }
 
+/// POSIX single-quote for remote `chmod` argv (SCP leaves mode 0644; Linux needs +x).
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Make a just-deployed Linux binary executable; no-op on Windows.
+fn chmod_remote_executable(
+    ssh: &SshClient,
+    worker: &WorkerConfig,
+    remote_path: &str,
+    os: RemoteOs,
+) -> Result<(), WorkerError> {
+    if os != RemoteOs::Linux {
+        return Ok(());
+    }
+    let cmd = format!("chmod +x -- {}", shell_single_quote(remote_path));
+    ssh.execute_remote_command(worker, &cmd, false)?;
+    log_w(worker, format!("chmod +x {remote_path}"));
+    Ok(())
+}
+
 /// Keep tools that match the remote OS; drop the other platform and macOS-tagged files.
 fn tool_relevant_for_remote(file_name: &str, os: RemoteOs) -> bool {
     let n = file_name.to_ascii_lowercase();
@@ -368,8 +389,42 @@ pub fn deploy_flamenco_binaries(
     log_w(worker, format!("deploy binaries → {remote_dir}"));
     ensure_remote_dir(ssh, worker, &remote_dir)?;
     let remote_exe = join_remote(&remote_dir, &exe_name, remote_os);
+    let local_len = fs::metadata(&local_exe)
+        .map_err(|e| WorkerError::Payload(format!("stat {}: {e}", local_exe.display())))?
+        .len();
+    let remote_len = remote_file_size(ssh, worker, &remote_exe)?;
+    // Windows: kill only when replacing a different (or missing) exe; identical size means leave the running worker alone.
+    // Linux: never kill; in-place replace of a running binary is fine.
+    if should_force_kill_before_replace(remote_os, local_len, remote_len) {
+        log_w(
+            worker,
+            format!(
+                "deploy: kill flamenco-worker before replace (local {local_len}, remote {remote_len:?})"
+            ),
+        );
+        if let Err(e) = force_kill_flamenco(ssh, worker, &exe_name) {
+            log_w(
+                worker,
+                format!("deploy: kill best-effort (continuing): {e}"),
+            );
+        }
+        // Brief gap so the image unlocks before SCP / temp+Move.
+        thread::sleep(Duration::from_millis(400));
+    } else if remote_os == RemoteOs::Windows {
+        log_w(
+            worker,
+            format!("deploy: remote exe matches ({local_len} bytes); skip kill"),
+        );
+    }
     log_w(worker, format!("deploy: {remote_exe}"));
-    let exe_bytes = deploy_one_file(ssh, worker, &local_exe, &remote_exe, remote_os)?;
+    let exe_bytes = if remote_os == RemoteOs::Windows && remote_len == Some(local_len) {
+        // Same bytes already on disk (and possibly still running); skip SCP overwrite.
+        log_w(worker, "deploy: skip exe copy (identical size)");
+        local_len
+    } else {
+        deploy_one_file(ssh, worker, &local_exe, &remote_exe, remote_os)?
+    };
+    chmod_remote_executable(ssh, worker, &remote_exe, remote_os)?;
 
     let tools_dir = Path::new(global.flamenco_install_root.trim()).join("tools");
     let mut tools_count = 0u32;
@@ -381,6 +436,7 @@ pub fn deploy_flamenco_binaries(
         }
         log_w(worker, format!("deploy: {remote}"));
         tools_bytes += deploy_one_file(ssh, worker, &local, &remote, remote_os)?;
+        chmod_remote_executable(ssh, worker, &remote, remote_os)?;
         tools_count += 1;
     }
 
@@ -444,9 +500,53 @@ fn force_kill_flamenco(
     Ok(())
 }
 
+/// Whether Windows deploy should `force_kill_flamenco` before overwriting the worker exe.
+///
+/// Linux never kills (in-place replace is fine). Windows kills only when the remote file is missing or a different size than the local candidate; identical size skips the kill.
+fn should_force_kill_before_replace(
+    os: RemoteOs,
+    local_len: u64,
+    remote_len: Option<u64>,
+) -> bool {
+    match os {
+        RemoteOs::Linux => false,
+        RemoteOs::Windows => remote_len != Some(local_len),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_force_kill_skips_identical_windows_exe() {
+        assert!(!should_force_kill_before_replace(
+            RemoteOs::Windows,
+            20_336_128,
+            Some(20_336_128)
+        ));
+        assert!(should_force_kill_before_replace(
+            RemoteOs::Windows,
+            20_336_128,
+            Some(19_000_000)
+        ));
+        assert!(should_force_kill_before_replace(
+            RemoteOs::Windows,
+            20_336_128,
+            None
+        ));
+        // Linux never kills regardless of size mismatch.
+        assert!(!should_force_kill_before_replace(
+            RemoteOs::Linux,
+            19_877_563,
+            None
+        ));
+        assert!(!should_force_kill_before_replace(
+            RemoteOs::Linux,
+            19_877_563,
+            Some(1)
+        ));
+    }
 
     #[test]
     fn join_remote_normalizes_windows() {

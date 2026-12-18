@@ -187,6 +187,14 @@ pub fn start_worker(
 ) -> Result<WorkerSession, WorkerError> {
     ensure_worker_ready(worker, kind)?;
     // Do NOT call Manager setstatus offline here; a queued offline request makes the new worker shut down right after sign-on (seen as "started ok" then Manager goes offline).
+    // Credentialed sign-off clears Manager "error" without that race; failure aborts Start (avoids a 409 task-fetch loop).
+    if kind == WorkerKind::Flamenco {
+        crate::log::worker(&worker.name, "start: credential sign-off (clear Manager error)");
+        remote_cred_signoff(ssh, worker, global).map_err(|e| WorkerError::StartFailed {
+            status: "cred-signoff".into(),
+            detail: e.to_string(),
+        })?;
+    }
     // Best-effort remote cleanup with a hard cap; a wedged SSH host must not block Start.
     crate::log::worker(&worker.name, "start: orphan cleanup");
     {
@@ -231,6 +239,8 @@ pub fn start_worker(
 }
 
 /// Manager API offline from the control PC, then tear down ssh + force leftovers.
+///
+/// Flamenco sequence: [`manager_signoff_local`] → [`orphan_cleanup`] (remote `taskkill` of flamenco-worker) → [`remote_cred_signoff`] → local ssh kill. Used by toolbar Stop and app exit so the remote process is never left running after UFL closes.
 pub fn stop_worker(
     ssh: &SshClient,
     worker: &WorkerConfig,
@@ -242,7 +252,7 @@ pub fn stop_worker(
     if kind == WorkerKind::Flamenco {
         // 1) Ask Manager for offline while the worker is still connected (IPv4-forced).
         crate::log::worker(&worker.name, "stop: Manager offline (local API, IPv4)");
-        match manager_signoff_local(worker, global) {
+        match manager_signoff_local(ssh, worker, global) {
             Ok(()) => crate::log::worker(&worker.name, "stop: Manager offline ok"),
             Err(e) => {
                 crate::log::worker(&worker.name, format!("stop: Manager offline incomplete: {e}"))
@@ -252,8 +262,15 @@ pub fn stop_worker(
         crate::log::worker(&worker.name, "stop: remote process cleanup");
         let _ = orphan_cleanup(ssh, worker, kind);
         // 3) Credential sign-off clears error→offline if the process never unregistered cleanly.
+        // Stop always continues after a visible log; do not block teardown on Manager reachability.
         crate::log::worker(&worker.name, "stop: credential sign-off");
-        let _ = remote_cred_signoff(ssh, worker, global);
+        match remote_cred_signoff(ssh, worker, global) {
+            Ok(()) => crate::log::worker(&worker.name, "stop: credential sign-off ok"),
+            Err(e) => crate::log::worker(
+                &worker.name,
+                format!("stop: credential sign-off FAILED (continuing): {e}"),
+            ),
+        }
     }
     // 4) Tear down local ssh last (remote work above needs the host reachable).
     if let Some(ref mut s) = session {
@@ -270,8 +287,9 @@ pub fn stop_worker(
     Ok(())
 }
 
-/// Ask Flamenco Manager (from this PC) to set the worker offline. No SSH.
+/// Ask Flamenco Manager (from this PC) to set the worker offline; on stuck "error", fall back to credentialed sign-off over SSH.
 pub fn manager_signoff_local(
+    ssh: &SshClient,
     worker: &WorkerConfig,
     global: &GlobalSettings,
 ) -> Result<(), WorkerError> {
@@ -286,12 +304,60 @@ pub fn manager_signoff_local(
             ("MANAGER_URL", &resolved.manager_url),
         ],
     );
-    run_local_powershell(&script)?;
-    Ok(())
+    match run_local_powershell(&script) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let detail = e.to_string();
+            // setstatus+poll left the worker in error; credentialed sign-off is what clears error→offline.
+            if detail.to_ascii_lowercase().contains("still error") {
+                crate::log::worker(
+                    &worker.name,
+                    "manager_signoff: still error after poll; credentialed sign-off fallback",
+                );
+                remote_cred_signoff(ssh, worker, global)?;
+                return Ok(());
+            }
+            Err(e)
+        }
+    }
 }
 
+/// Remote script exit when 403 cleared a stale credentials file (Start may re-register).
+const CRED_SIGNOFF_STALE_CLEARED: i32 = 2;
+
 /// On the worker host: POST worker/sign-off with flamenco-worker-credentials.yaml (clears error).
+/// Propagates remote script failure (non-zero exit after retries) so Start can abort loudly.
+/// Exit 2 (403 / wrong identity): stale creds were moved aside; re-run once so a no-creds path returns cleanly and flamenco-worker can register fresh on Start.
 pub fn remote_cred_signoff(
+    ssh: &SshClient,
+    worker: &WorkerConfig,
+    global: &GlobalSettings,
+) -> Result<(), WorkerError> {
+    match run_remote_cred_signoff(ssh, worker, global) {
+        Ok(()) => Ok(()),
+        Err(e) if cred_signoff_stale_cleared(&e) => {
+            crate::log::worker(
+                &worker.name,
+                "cred_signoff: stale credentials cleared (403); re-running once without them",
+            );
+            match run_remote_cred_signoff(ssh, worker, global) {
+                Ok(()) => Ok(()),
+                // Second 403 (another stale candidate) still means identity was cleared; allow Start to re-register.
+                Err(e2) if cred_signoff_stale_cleared(&e2) => {
+                    crate::log::worker(
+                        &worker.name,
+                        "cred_signoff: additional stale creds cleared; continuing for re-register",
+                    );
+                    Ok(())
+                }
+                Err(e2) => Err(e2),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn run_remote_cred_signoff(
     ssh: &SshClient,
     worker: &WorkerConfig,
     global: &GlobalSettings,
@@ -308,9 +374,19 @@ pub fn remote_cred_signoff(
     Ok(())
 }
 
+fn cred_signoff_stale_cleared(err: &WorkerError) -> bool {
+    match err {
+        WorkerError::Ssh(SshError::CommandFailed { exit_code, detail }) => {
+            *exit_code == CRED_SIGNOFF_STALE_CLEARED
+                || detail.to_ascii_lowercase().contains("stale creds cleared")
+        }
+        _ => false,
+    }
+}
+
 /// Best-effort alias used by revive / callers that previously used remote SSH signoff.
 pub fn remote_signoff(
-    _ssh: &SshClient,
+    ssh: &SshClient,
     worker: &WorkerConfig,
     global: &GlobalSettings,
     kind: WorkerKind,
@@ -318,7 +394,7 @@ pub fn remote_signoff(
     if kind != WorkerKind::Flamenco {
         return Ok(());
     }
-    manager_signoff_local(worker, global)
+    manager_signoff_local(ssh, worker, global)
 }
 
 /// Thin remote force-cleanup for leftover flamenco-worker / old controller / scheduled tasks.
@@ -546,6 +622,65 @@ mod tests {
         assert!(EXIT_CLEANUP_PS1.contains("Resolve-ManagerIpv4"));
         assert!(!MANAGER_SIGNOFF_PS1.contains("GenerateConsoleCtrlEvent"));
         assert!(!MANAGER_SIGNOFF_PS1.contains("taskkill"));
+    }
+
+    #[test]
+    fn remote_cred_signoff_retries_then_exits_nonzero() {
+        // Connection-refused / POST failures must not exit 0 (that left Start launching into a 409 loop).
+        assert!(REMOTE_CRED_SIGNOFF_PS1.contains("worker/sign-off"));
+        assert!(REMOTE_CRED_SIGNOFF_PS1.contains("maxAttempts"));
+        assert!(REMOTE_CRED_SIGNOFF_PS1.contains("failed after retries"));
+        assert!(REMOTE_CRED_SIGNOFF_PS1.contains("exit 1"));
+        let ok_idx = REMOTE_CRED_SIGNOFF_PS1
+            .find("cred_signoff: ok")
+            .expect("ok path");
+        let fail_idx = REMOTE_CRED_SIGNOFF_PS1
+            .find("failed after retries")
+            .expect("fail path");
+        assert!(ok_idx < fail_idx);
+    }
+
+    #[test]
+    fn remote_cred_signoff_prefers_stock_flamenco_creds() {
+        // UFL install dir is often empty of creds; stock Flamenco trees hold the real secrets.
+        assert!(REMOTE_CRED_SIGNOFF_PS1.contains("Blender Foundation\\Flamenco"));
+        assert!(REMOTE_CRED_SIGNOFF_PS1.contains("flamenco\\flamenco-worker-credentials.yaml"));
+        assert!(REMOTE_CRED_SIGNOFF_PS1.contains("credCandidates"));
+        let stock = REMOTE_CRED_SIGNOFF_PS1
+            .find("Blender Foundation")
+            .expect("stock windows path");
+        let ufl = REMOTE_CRED_SIGNOFF_PS1
+            .find("UFL\\Flamenco")
+            .expect("ufl fallback");
+        assert!(stock < ufl);
+    }
+
+    #[test]
+    fn remote_cred_signoff_403_moves_aside_and_exits_two() {
+        // 403 must not burn retries; move stale file aside and exit 2 for a Rust re-run.
+        assert!(REMOTE_CRED_SIGNOFF_PS1.contains("$code -eq 403"));
+        assert!(REMOTE_CRED_SIGNOFF_PS1.contains("stale-403-"));
+        assert!(REMOTE_CRED_SIGNOFF_PS1.contains("stale creds cleared, retry sign-off"));
+        assert!(REMOTE_CRED_SIGNOFF_PS1.contains("exit 2"));
+        let forbid = REMOTE_CRED_SIGNOFF_PS1.find("$code -eq 403").expect("403 branch");
+        let retry_fail = REMOTE_CRED_SIGNOFF_PS1
+            .find("failed after retries")
+            .expect("retry fail");
+        assert!(forbid < retry_fail);
+    }
+
+    #[test]
+    fn cred_signoff_stale_cleared_detects_exit_two() {
+        let e = WorkerError::Ssh(SshError::CommandFailed {
+            exit_code: CRED_SIGNOFF_STALE_CLEARED,
+            detail: "cred_signoff: stale creds cleared, retry sign-off".into(),
+        });
+        assert!(cred_signoff_stale_cleared(&e));
+        let other = WorkerError::Ssh(SshError::CommandFailed {
+            exit_code: 1,
+            detail: "cred_signoff: failed after retries: connection refused".into(),
+        });
+        assert!(!cred_signoff_stale_cleared(&other));
     }
 
     #[test]

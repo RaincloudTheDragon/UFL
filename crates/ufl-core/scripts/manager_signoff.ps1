@@ -59,7 +59,7 @@ $deadline = [datetime]::UtcNow.AddSeconds(15)
 while ([datetime]::UtcNow -lt $deadline) {
     $now = Get-WorkerEntries $ManagerUrl
     if ($null -eq $now) {
-        # Transient list failure — keep waiting; do NOT treat as offline.
+        # Transient list failure; keep waiting; do NOT treat as offline.
         Start-Sleep -Milliseconds 400
         continue
     }

@@ -3,8 +3,10 @@ $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
-# Controller holds worker.log open; AppendAllText(FileShare.Read) fails; use ReadWrite share.
-$uflLog = Join-Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'logs') 'worker.log'
+# Log under LocalApplicationData\UFL\logs (session scripts live in /tmp; Parent of $PSScriptRoot is empty on Linux and Join-Path throws under ErrorAction Stop).
+$uflLogDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'UFL\logs'
+try { New-Item -ItemType Directory -Path $uflLogDir -Force | Out-Null } catch {}
+$uflLog = Join-Path $uflLogDir 'worker.log'
 function Write-UflLog([string]$Message) {
     $line = '[FLAMENCO {0}] {1}' -f (Get-Date).ToUniversalTime().ToString('u'), $Message
     try {
@@ -81,6 +83,10 @@ try {
     if (-not (Test-Path -LiteralPath $exePath)) {
         Write-UflLog ("Error: @@WORKER_EXE@@ not found in $workerPath")
         exit 1
+    }
+    # SCP deploy often leaves 0644; Linux Start-Process then fails with Permission denied.
+    if ($IsLinux -or $IsMacOS) {
+        & chmod +x -- $exePath 2>$null
     }
     Write-UflLog ("Starting @@WORKER_EXE@@ in $workerPath")
     # Start-Process -NoNewWindow -Wait: stable under ssh -t (plain `&` exited immediately on some hosts).
