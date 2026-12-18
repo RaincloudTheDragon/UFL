@@ -5,9 +5,13 @@
 //! Per-worker YAML (`task_types`) is owned by UFL until Flamenco Worker API lands.
 
 use crate::prefs::{FlamencoConfig, GlobalSettings, NetworkDriveMap, WorkerConfig};
+use crate::ssh::RemoteOs;
 
-/// Default worker binary name when prefs leave `flamenco_worker_exe` empty.
+/// Default worker binary name when prefs leave `flamenco_worker_exe` empty (Windows).
 pub const DEFAULT_WORKER_EXE: &str = "flamenco-worker.exe";
+
+/// Default Linux worker binary when prefs leave `flamenco_worker_exe` empty.
+pub const DEFAULT_WORKER_EXE_LINUX: &str = "flamenco-worker";
 
 /// Default remote install/cwd when neither worker nor global path is set.
 ///
@@ -95,10 +99,19 @@ pub struct FlamencoResolved {
 }
 
 impl FlamencoResolved {
-    /// Resolve path/exe/maps/manager/types from prefs.
+    /// Resolve path/exe/maps/manager/types from prefs (Windows exe default).
     pub fn from_prefs(
         worker: &WorkerConfig,
         global: &GlobalSettings,
+    ) -> Result<Self, FlamencoError> {
+        Self::from_prefs_with_os(worker, global, RemoteOs::Windows)
+    }
+
+    /// Like [`Self::from_prefs`], but pick the worker binary name for `os`.
+    pub fn from_prefs_with_os(
+        worker: &WorkerConfig,
+        global: &GlobalSettings,
+        os: RemoteOs,
     ) -> Result<Self, FlamencoError> {
         let Some(flamenco) = worker.worker_types.flamenco.as_ref() else {
             return Err(FlamencoError::NotConfigured);
@@ -110,7 +123,7 @@ impl FlamencoResolved {
         if worker_path.is_empty() {
             return Err(FlamencoError::MissingWorkerPath);
         }
-        let worker_exe = resolve_exe(global);
+        let worker_exe = resolve_exe_for_os(global, os);
         let manager_url = resolve_manager_url(flamenco, global);
         Ok(Self {
             worker_path,
@@ -137,12 +150,28 @@ pub fn resolve_remote_dir(flamenco: &FlamencoConfig, global: &GlobalSettings) ->
     DEFAULT_FLAMENCO_REMOTE_DIR.to_string()
 }
 
-fn resolve_exe(global: &GlobalSettings) -> String {
-    let exe = global.flamenco_worker_exe.trim();
-    if exe.is_empty() {
-        DEFAULT_WORKER_EXE.to_string()
-    } else {
-        exe.to_string()
+/// Worker binary basename for the remote OS (empty prefs → platform default; strip `.exe` on Linux).
+pub fn resolve_exe_for_os(global: &GlobalSettings, os: RemoteOs) -> String {
+    let configured = global.flamenco_worker_exe.trim();
+    match os {
+        RemoteOs::Windows => {
+            if configured.is_empty() {
+                DEFAULT_WORKER_EXE.to_string()
+            } else {
+                configured.to_string()
+            }
+        }
+        RemoteOs::Linux => {
+            if configured.is_empty() {
+                DEFAULT_WORKER_EXE_LINUX.to_string()
+            } else if configured.len() >= 4
+                && configured.as_bytes()[configured.len() - 4..].eq_ignore_ascii_case(b".exe")
+            {
+                configured[..configured.len() - 4].to_string()
+            } else {
+                configured.to_string()
+            }
+        }
     }
 }
 
@@ -217,12 +246,21 @@ fn ps_single_quoted(value: &str) -> String {
     format!("'{escaped}'")
 }
 
-/// Build the remote PowerShell payload for a Flamenco worker (no network I/O).
+/// Build the remote PowerShell payload for a Flamenco worker (no network I/O; Windows exe default).
 pub fn build_payload(
     worker: &WorkerConfig,
     global: &GlobalSettings,
 ) -> Result<String, FlamencoError> {
-    let resolved = FlamencoResolved::from_prefs(worker, global)?;
+    build_payload_for_os(worker, global, RemoteOs::Windows)
+}
+
+/// Like [`build_payload`], using the worker binary name for `os`.
+pub fn build_payload_for_os(
+    worker: &WorkerConfig,
+    global: &GlobalSettings,
+    os: RemoteOs,
+) -> Result<String, FlamencoError> {
+    let resolved = FlamencoResolved::from_prefs_with_os(worker, global, os)?;
     Ok(render_payload(&resolved))
 }
 
@@ -566,6 +604,29 @@ mod tests {
         let script = build_payload(&sample_worker(), &global).expect("payload");
         assert!(script.contains("flamenco-worker"));
         assert!(!script.contains("flamenco-worker.exe"));
+    }
+
+    #[test]
+    fn resolve_exe_strips_exe_for_linux() {
+        let mut global = sample_global();
+        assert_eq!(
+            resolve_exe_for_os(&global, RemoteOs::Windows),
+            DEFAULT_WORKER_EXE
+        );
+        assert_eq!(
+            resolve_exe_for_os(&global, RemoteOs::Linux),
+            DEFAULT_WORKER_EXE_LINUX
+        );
+        global.flamenco_worker_exe = "flamenco-worker.exe".into();
+        assert_eq!(
+            resolve_exe_for_os(&global, RemoteOs::Linux),
+            "flamenco-worker"
+        );
+        global.flamenco_worker_exe = "custom-worker".into();
+        assert_eq!(
+            resolve_exe_for_os(&global, RemoteOs::Linux),
+            "custom-worker"
+        );
     }
 
     #[test]

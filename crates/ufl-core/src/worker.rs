@@ -207,7 +207,15 @@ pub fn start_worker(
     // Brief gap so sshd can drop the cleanup connection before the long-lived session.
     thread::sleep(Duration::from_millis(300));
 
-    let payload_script = build_mode_payload(worker, global, kind)?;
+    // Flamenco binary name is OS-specific; probe before building the Start payload.
+    let payload_script = match kind {
+        WorkerKind::Flamenco => {
+            let os = ssh.remote_os(worker)?;
+            flamenco::build_payload_for_os(worker, global, os)
+                .map_err(|e| WorkerError::Payload(e.to_string()))?
+        }
+        WorkerKind::SheepIt => build_mode_payload(worker, global, kind)?,
+    };
     crate::log::worker(&worker.name, "start: spawning ssh -t session");
     let session = ssh
         .spawn_session_script(worker, &payload_script)

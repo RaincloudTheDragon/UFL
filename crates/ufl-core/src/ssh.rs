@@ -601,8 +601,9 @@ fn run_capture(
         }
     }
     let output = child.wait_with_output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    // Normalize both streams so UI modals / status never see PS7 ANSI or CLIXML blobs.
+    let stdout = normalize_captured_stream(&String::from_utf8_lossy(&output.stdout));
+    let stderr = normalize_captured_stream(&String::from_utf8_lossy(&output.stderr));
     if !output.status.success() && !interactive {
         let detail = if stderr.trim().is_empty() {
             stdout
@@ -617,16 +618,70 @@ fn run_capture(
         });
     }
     let mut result = stdout;
-    // PowerShell often dumps `#< CLIXML` progress records on stderr; keep real errors only.
-    let stderr_useful = strip_powershell_clixml(&stderr);
-    if !stderr_useful.trim().is_empty() && !interactive {
+    if !stderr.trim().is_empty() && !interactive {
         if result.trim().is_empty() {
-            result = stderr_useful;
+            result = stderr;
         } else {
-            result = format!("{result}\n\n=== STDERR ===\n{stderr_useful}");
+            result = format!("{result}\n\n=== STDERR ===\n{stderr}");
         }
     }
     Ok(result)
+}
+
+/// Strip ANSI + CLIXML so captured SSH text is safe for egui modals and status lines.
+fn normalize_captured_stream(s: &str) -> String {
+    strip_powershell_clixml(&strip_ansi_escapes(s))
+}
+
+/// Remove CSI / OSC ANSI sequences (PowerShell 7 colors stderr with SGR).
+fn strip_ansi_escapes(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                // CSI: ESC [ … final-byte in @-~
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        i += 1;
+                        if (0x40..=0x7e).contains(&b) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: ESC ] … BEL or ESC \
+                b']' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                // Other single-char escapes (e.g. ESC c); skip one byte.
+                _ => i += 1,
+            }
+            continue;
+        }
+        // Copy one UTF-8 scalar without splitting multi-byte sequences.
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Drop PowerShell CLIXML progress blobs from stderr (they break "last line" parsers).
@@ -745,5 +800,18 @@ mod tests {
         assert!(cleaned.contains("more"));
         assert!(!cleaned.contains("CLIXML"));
         assert!(!cleaned.contains("progress"));
+    }
+
+    #[test]
+    fn strip_ansi_removes_ps7_sgr() {
+        let raw = "\x1b[31;1mGet-Item:\x1b[0m Cannot find path '/home/worker/.local/share/UFL/Flamenco/flamenco-worker.yaml'";
+        let cleaned = strip_ansi_escapes(raw);
+        assert_eq!(
+            cleaned,
+            "Get-Item: Cannot find path '/home/worker/.local/share/UFL/Flamenco/flamenco-worker.yaml'"
+        );
+        assert!(!cleaned.contains('\u{1b}'));
+        let normalized = normalize_captured_stream(raw);
+        assert_eq!(normalized, cleaned);
     }
 }
