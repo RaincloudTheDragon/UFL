@@ -2620,15 +2620,25 @@ impl eframe::App for UflApp {
                     });
                     let flamenco_ops = self.selection_has_flamenco();
                     ui.add_enabled_ui(flamenco_ops, |ui| {
-                        if ui
-                            .button("Deploy binaries")
-                            .on_hover_text(
-                                "Copy Flamenco exe + tools from install root to selected remotes",
-                            )
-                            .clicked()
-                        {
-                            self.run_selected_batch(BatchOp::DeployBinaries);
-                        }
+                        // Disabled until Settings has a usable control-side Flamenco install root.
+                        let binary_source =
+                            flamenco_deploy::ensure_binary_deploy_source(&self.prefs.global_settings);
+                        ui.add_enabled_ui(binary_source.is_ok(), |ui| {
+                            let tip = match &binary_source {
+                                Ok(()) => {
+                                    "Copy Flamenco exe + tools from install root to selected remotes"
+                                        .to_string()
+                                }
+                                Err(e) => format!("Set Flamenco install root in Settings: {e}"),
+                            };
+                            if ui
+                                .button("Deploy binaries")
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                self.run_selected_batch(BatchOp::DeployBinaries);
+                            }
+                        });
                         if ui
                             .button("Deploy YAML")
                             .on_hover_text(

@@ -18,7 +18,8 @@ pub use flamenco::{
     DEFAULT_WORKER_EXE, TASK_TYPE_PRESETS,
 };
 pub use flamenco_deploy::{
-    deploy_flamenco_binaries, deploy_flamenco_yaml, revive_flamenco_worker,
+    deploy_flamenco_binaries, deploy_flamenco_yaml, ensure_binary_deploy_source,
+    revive_flamenco_worker,
 };
 pub use prefs::{
     app_root, default_flamenco_task_types, ensure_logs_dir, lines_to_list, list_local_network_drive_maps,

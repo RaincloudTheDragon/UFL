@@ -239,6 +239,11 @@ fn local_exe_path(global: &GlobalSettings) -> Result<PathBuf, FlamencoError> {
     Ok(path)
 }
 
+/// Control-side Flamenco distro check (empty root / missing exe) before fanning out deploy.
+pub fn ensure_binary_deploy_source(global: &GlobalSettings) -> Result<(), FlamencoError> {
+    local_exe_path(global).map(|_| ())
+}
+
 /// Keep tools that match the remote OS; drop the other platform and macOS-tagged files.
 fn tool_relevant_for_remote(file_name: &str, os: RemoteOs) -> bool {
     let n = file_name.to_ascii_lowercase();
