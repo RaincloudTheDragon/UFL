@@ -711,10 +711,20 @@ impl WorkerEditDraft {
     }
 }
 
+/// Bulk plaintext editor for every worker's Flamenco `task_types` (GigaMux Copy list format).
+#[derive(Debug, Clone)]
+struct TaskTypesEditDraft {
+    text: String,
+    error: String,
+    /// When opened from Settings, restore this draft on Apply/Cancel.
+    return_to_settings: Option<SettingsDraft>,
+}
+
 #[derive(Debug, Clone)]
 enum DialogKind {
     Settings(SettingsDraft),
     WorkerEdit(WorkerEditDraft),
+    TaskTypesEdit(TaskTypesEditDraft),
 }
 
 /// Important remote-job error modal (GigaMux AlertPrompt). Does not expand the log panel.
@@ -959,6 +969,29 @@ impl UflApp {
         self.dialog = Some(DialogKind::WorkerEdit(WorkerEditDraft::for_new(&self.prefs)));
     }
 
+    fn apply_task_types_edit_ok(&mut self, draft: &TaskTypesEditDraft) {
+        let pairs = match flamenco::parse_worker_task_types_plaintext(&draft.text) {
+            Ok(p) => p,
+            Err(e) => {
+                // Should not reach here; Apply validates first and keeps the dialog open.
+                self.set_status(format!("task_types edit failed: {e}"));
+                return;
+            }
+        };
+        let report = flamenco::apply_worker_task_types(&mut self.prefs.workers, &pairs);
+        self.mark_prefs_dirty();
+        self.autosave_prefs();
+        self.sync_editor_from_active();
+        let mut msg = format!("Updated {} worker task_types.", report.updated);
+        if !report.skipped_unknown.is_empty() {
+            msg.push_str(&format!(
+                " Skipped unknown: {}.",
+                report.skipped_unknown.join(", ")
+            ));
+        }
+        self.set_status(msg);
+    }
+
     fn apply_settings_ok(&mut self, mut draft: SettingsDraft) {
         self.prefs.verbose = draft.verbose;
         self.prefs.global_settings = draft.into_global_settings();
@@ -1045,6 +1078,8 @@ impl UflApp {
             return;
         };
         let mut action = DialogAction::Continue;
+        // Settings → TaskTypesEdit keeps the settings draft until Apply/Cancel returns.
+        let mut open_task_types_from_settings = false;
         match dialog {
             DialogKind::Settings(draft) => {
                 let modal = egui::Modal::new(egui::Id::unique("ufl_settings")).show(ctx, |ui| {
@@ -1138,6 +1173,19 @@ impl UflApp {
                                         draft.selected_task_type = None;
                                     }
                                 });
+                                ui.add_space(4.0);
+                                if ui
+                                    .add_enabled(
+                                        !self.prefs.workers.is_empty(),
+                                        egui::Button::new("Edit worker task_types…"),
+                                    )
+                                    .on_hover_text(
+                                        "Edit every worker's Flamenco task_types as plaintext (GigaMux Copy list format)",
+                                    )
+                                    .clicked()
+                                {
+                                    open_task_types_from_settings = true;
+                                }
                                 if !draft.flamenco_task_types.is_empty() {
                                     ui.label("Selected (Del / right-click Delete to remove):");
                                     let mut remove_idx: Option<usize> = None;
@@ -1508,16 +1556,86 @@ impl UflApp {
                     action = DialogAction::Cancel;
                 }
             }
+            DialogKind::TaskTypesEdit(draft) => {
+                let modal =
+                    egui::Modal::new(egui::Id::unique("ufl_task_types_edit")).show(ctx, |ui| {
+                        ui.set_min_width(480.0);
+                        ui.heading("Edit task_types");
+                        ui.label(
+                            egui::RichText::new(
+                                "Worker name, then comma-separated task_types (alternating lines). Paste a GigaMux Copy list or edit here.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut draft.text)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(18)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                        if !draft.error.is_empty() {
+                            ui.colored_label(egui::Color32::from_rgb(200, 80, 80), &draft.error);
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Cancel").clicked() {
+                                action = DialogAction::Cancel;
+                            }
+                            if ui.button("Apply").clicked() {
+                                match flamenco::parse_worker_task_types_plaintext(&draft.text) {
+                                    Ok(_) => {
+                                        draft.error.clear();
+                                        action = DialogAction::Ok;
+                                    }
+                                    Err(e) => {
+                                        draft.error = e;
+                                    }
+                                }
+                            }
+                        });
+                    });
+                if modal.should_close() && action == DialogAction::Continue {
+                    action = DialogAction::Cancel;
+                }
+            }
+        }
+
+        if open_task_types_from_settings {
+            if let Some(DialogKind::Settings(settings)) = self.dialog.take() {
+                self.apply_editor_to_active();
+                self.dialog = Some(DialogKind::TaskTypesEdit(TaskTypesEditDraft {
+                    text: flamenco::worker_task_types_plaintext(&self.prefs.workers),
+                    error: String::new(),
+                    return_to_settings: Some(settings),
+                }));
+            }
+            return;
         }
 
         match action {
             DialogAction::Continue => {}
-            DialogAction::Cancel => {
-                self.dialog = None;
-            }
+            DialogAction::Cancel => match self.dialog.take() {
+                Some(DialogKind::TaskTypesEdit(draft)) => {
+                    if let Some(settings) = draft.return_to_settings {
+                        self.dialog = Some(DialogKind::Settings(settings));
+                    }
+                }
+                _ => {
+                    self.dialog = None;
+                }
+            },
             DialogAction::Ok => match self.dialog.take() {
                 Some(DialogKind::Settings(draft)) => self.apply_settings_ok(draft),
                 Some(DialogKind::WorkerEdit(draft)) => self.apply_worker_edit_ok(draft),
+                Some(DialogKind::TaskTypesEdit(draft)) => {
+                    let back = draft.return_to_settings.clone();
+                    self.apply_task_types_edit_ok(&draft);
+                    if let Some(settings) = back {
+                        self.dialog = Some(DialogKind::Settings(settings));
+                    }
+                }
                 None => {}
             },
         }

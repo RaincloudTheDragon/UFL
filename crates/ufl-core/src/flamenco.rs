@@ -343,6 +343,94 @@ pub fn ensure_flamenco(worker: &mut WorkerConfig) -> &mut FlamencoConfig {
         .expect("flamenco just inserted")
 }
 
+/// Result of applying a plaintext worker `task_types` blob to prefs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ApplyTaskTypesReport {
+    /// Workers whose Flamenco `task_types` were replaced.
+    pub updated: usize,
+    /// Paste names that did not match any worker (case-insensitive).
+    pub skipped_unknown: Vec<String>,
+}
+
+/// GigaMux-compatible clipboard dump: worker name, then comma-separated `task_types`, alternating lines.
+///
+/// Prefs list order. Workers without Flamenco still emit a name + empty types line.
+pub fn worker_task_types_plaintext(workers: &[WorkerConfig]) -> String {
+    let mut lines = Vec::with_capacity(workers.len() * 2);
+    for w in workers {
+        lines.push(w.name.clone());
+        let types = w
+            .worker_types
+            .flamenco
+            .as_ref()
+            .map(|f| f.task_types.join(", "))
+            .unwrap_or_default();
+        lines.push(types);
+    }
+    lines.join("\n")
+}
+
+/// Parse alternating name / comma-separated types lines.
+///
+/// Blank lines between pairs are skipped. An empty types line (worker with no types) is kept as an empty vec. Odd leftover name with no types line returns `Err`.
+pub fn parse_worker_task_types_plaintext(text: &str) -> Result<Vec<(String, Vec<String>)>, String> {
+    // Prefer split over lines(): a trailing empty types line (last worker, no types) must survive.
+    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let name = lines[i].trim();
+        i += 1;
+        if name.is_empty() {
+            // Blank separator between pairs (or a trailing newline after the last types line).
+            continue;
+        }
+        if i >= lines.len() {
+            return Err(format!(
+                "worker '{name}' is missing a task_types line (odd leftover name)"
+            ));
+        }
+        let types_line = lines[i];
+        i += 1;
+        let mut types = Vec::new();
+        for part in types_line.split(',') {
+            let t = part.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if !types.iter().any(|x: &String| x == t) {
+                types.push(t.to_string());
+            }
+        }
+        out.push((name.to_string(), types));
+    }
+    Ok(out)
+}
+
+/// Replace Flamenco `task_types` for workers matched by name (ASCII case-insensitive).
+///
+/// Ensures Flamenco is enabled on each updated worker. Unknown names are reported, not created.
+pub fn apply_worker_task_types(
+    workers: &mut [WorkerConfig],
+    pairs: &[(String, Vec<String>)],
+) -> ApplyTaskTypesReport {
+    let mut report = ApplyTaskTypesReport::default();
+    for (name, types) in pairs {
+        let key = name.to_ascii_lowercase();
+        let Some(worker) = workers
+            .iter_mut()
+            .find(|w| w.name.to_ascii_lowercase() == key)
+        else {
+            report.skipped_unknown.push(name.clone());
+            continue;
+        };
+        let flamenco = ensure_flamenco(worker);
+        flamenco.task_types = types.clone();
+        report.updated += 1;
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,5 +598,74 @@ mod tests {
             resolved.task_types,
             crate::prefs::default_flamenco_task_types()
         );
+    }
+
+    #[test]
+    fn task_types_plaintext_round_trip() {
+        let mut a = sample_worker();
+        a.name = "worker-one".into();
+        a.worker_types.flamenco.as_mut().unwrap().task_types =
+            vec!["misc".into(), "cpu".into(), "nvenc".into()];
+        let mut b = sample_worker();
+        b.id = 2;
+        b.name = "worker-two".into();
+        b.worker_types.flamenco = None;
+        let text = worker_task_types_plaintext(&[a.clone(), b.clone()]);
+        assert_eq!(text, "worker-one\nmisc, cpu, nvenc\nworker-two\n");
+        let pairs = parse_worker_task_types_plaintext(&text).expect("parse");
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    "worker-one".into(),
+                    vec!["misc".into(), "cpu".into(), "nvenc".into()]
+                ),
+                ("worker-two".into(), vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_skips_pair_blanks_and_dedupes_types() {
+        let pairs = parse_worker_task_types_plaintext(
+            "worker-a\nmisc, cpu, misc, , nvenc\n\nworker-b\ncpu\n",
+        )
+        .expect("parse");
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    "worker-a".into(),
+                    vec!["misc".into(), "cpu".into(), "nvenc".into()]
+                ),
+                ("worker-b".into(), vec!["cpu".into()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_odd_leftover_name_errors() {
+        // No trailing newline → no types line at all (unlike `name\n` which is name + empty types).
+        let err = parse_worker_task_types_plaintext("only-name").unwrap_err();
+        assert!(err.contains("missing a task_types line"));
+    }
+
+    #[test]
+    fn apply_task_types_case_insensitive_and_skips_unknown() {
+        let mut workers = vec![sample_worker()];
+        workers[0].name = "Worker-One".into();
+        workers[0].worker_types.flamenco = None;
+        let pairs = vec![
+            (
+                "worker-one".into(),
+                vec!["misc".into(), "nvenc-ada".into()],
+            ),
+            ("missing-worker".into(), vec!["cpu".into()]),
+        ];
+        let report = apply_worker_task_types(&mut workers, &pairs);
+        assert_eq!(report.updated, 1);
+        assert_eq!(report.skipped_unknown, vec!["missing-worker".to_string()]);
+        let f = workers[0].worker_types.flamenco.as_ref().expect("enabled");
+        assert_eq!(f.task_types, vec!["misc".to_string(), "nvenc-ada".to_string()]);
     }
 }

@@ -11,9 +11,11 @@ pub mod ssh;
 pub mod worker;
 
 pub use flamenco::{
-    build_payload as build_flamenco_payload, ensure_flamenco, flamenco_workers, is_flamenco_worker,
-    localappdata_relative, render_worker_yaml, render_worker_yaml_from_prefs, FlamencoError,
-    FlamencoResolved, DEFAULT_FLAMENCO_REMOTE_DIR, DEFAULT_WORKER_EXE, TASK_TYPE_PRESETS,
+    apply_worker_task_types, build_payload as build_flamenco_payload, ensure_flamenco,
+    flamenco_workers, is_flamenco_worker, localappdata_relative, parse_worker_task_types_plaintext,
+    render_worker_yaml, render_worker_yaml_from_prefs, worker_task_types_plaintext,
+    ApplyTaskTypesReport, FlamencoError, FlamencoResolved, DEFAULT_FLAMENCO_REMOTE_DIR,
+    DEFAULT_WORKER_EXE, TASK_TYPE_PRESETS,
 };
 pub use flamenco_deploy::{
     deploy_flamenco_binaries, deploy_flamenco_yaml, revive_flamenco_worker,
