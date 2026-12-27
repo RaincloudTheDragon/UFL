@@ -756,6 +756,10 @@ struct UflApp {
     box_select: Option<BoxSelect>,
     /// Last frame's left worker panel rect (Ctrl+A while hovering the pane).
     worker_panel_rect: Option<egui::Rect>,
+    /// Visible row count for PgUp/PgDn (updated while painting the worker list).
+    list_page_rows: usize,
+    /// After keyboard nav, scroll the active row into view once.
+    scroll_sel_into_view: bool,
     /// Latest status line (shown on the collapsed bottom bar).
     status: String,
     /// Session log lines (Ctrl+J panel); capped by [`trim_log`].
@@ -793,6 +797,8 @@ impl UflApp {
             active: None,
             box_select: None,
             worker_panel_rect: None,
+            list_page_rows: 10,
+            scroll_sel_into_view: false,
             status: String::new(),
             session_log: Vec::new(),
             log_open: false,
@@ -877,8 +883,65 @@ impl UflApp {
                 self.move_active_worker(-1);
             } else if alt_down {
                 self.move_active_worker(1);
+            } else if self.pending_alert.is_none() && !egui::Popup::is_any_open(ctx) {
+                self.handle_list_nav(ctx);
             }
         }
+    }
+
+    /// Worker-list nav (GigaMux): ↑/↓ step; PgUp/PgDn page; Ctrl+↑/↓ + Home/End jump edges; Shift+Home/End/PgUp/PgDn range-select.
+    fn handle_list_nav(&mut self, ctx: &egui::Context) {
+        let page = self.list_page_rows.max(1) as isize;
+        let nav = ctx.input(|i| {
+            let (ctrl, shift) = (i.modifiers.command, i.modifiers.shift);
+            let key = |k| i.key_pressed(k);
+            if key(egui::Key::Home) {
+                Some((isize::MIN, shift))
+            } else if key(egui::Key::End) {
+                Some((isize::MAX, shift))
+            } else if ctrl && key(egui::Key::ArrowUp) {
+                Some((isize::MIN, false))
+            } else if ctrl && key(egui::Key::ArrowDown) {
+                Some((isize::MAX, false))
+            } else if key(egui::Key::PageUp) {
+                Some((-page, shift))
+            } else if key(egui::Key::PageDown) {
+                Some((page, shift))
+            } else if key(egui::Key::ArrowUp) {
+                Some((-1, false))
+            } else if key(egui::Key::ArrowDown) {
+                Some((1, false))
+            } else {
+                None
+            }
+        });
+        if let Some((delta, extend)) = nav {
+            self.navigate_list(delta, extend);
+        }
+    }
+
+    /// Move the active worker by `delta` visible rows (clamped); `extend` range-selects from the anchor. `isize::MIN`/`MAX` jump to an edge.
+    fn navigate_list(&mut self, delta: isize, extend: bool) {
+        let visible = self.visible_indices();
+        let Some(cur) = self
+            .active
+            .and_then(|a| visible.iter().position(|&i| i == a))
+        else {
+            return;
+        };
+        let next = (cur as isize)
+            .saturating_add(delta)
+            .clamp(0, visible.len() as isize - 1) as usize;
+        if extend {
+            self.select_anchor = self.select_anchor.or(self.active);
+            self.select_visible_range(visible[next]);
+        } else if next != cur {
+            self.set_single_selection(visible[next]);
+        } else if !matches!(delta, isize::MIN | isize::MAX) {
+            // Stepping past an edge is a no-op; edge jumps still bring the row back into view.
+            return;
+        }
+        self.scroll_sel_into_view = true;
     }
 
     /// Bottom status / expandable session log (GigaMux Ctrl+J panel).
@@ -2131,7 +2194,7 @@ impl UflApp {
         });
         ui.label(
             egui::RichText::new(
-                "Ctrl+A select all, click-drag box, Ctrl/Cmd+click toggle, Shift+click range, Del remove.",
+                "↑/↓, PgUp/PgDn, Home/End navigate, Ctrl+A select all, click-drag box, Ctrl/Cmd+click toggle, Shift+click range, Del remove.",
             )
             .small()
             .weak(),
@@ -2178,6 +2241,18 @@ impl UflApp {
                         let selected = self.selected.contains(&idx);
                         let response = ui.selectable_label(selected, label);
                         row_rects.push((idx, response.rect));
+                        // Keyboard nav asks once; snap only if the row is off-screen (GigaMux).
+                        if self.scroll_sel_into_view && self.active == Some(idx) {
+                            let clip = ui.clip_rect().y_range();
+                            let row = response.rect;
+                            if !(clip.contains(row.top()) && clip.contains(row.bottom())) {
+                                response.scroll_to_me_animation(
+                                    Some(egui::Align::Center),
+                                    egui::style::ScrollAnimation::none(),
+                                );
+                            }
+                            self.scroll_sel_into_view = false;
+                        }
                         if response.clicked() {
                             pending_click =
                                 Some((idx, response.ctx.input(|i| i.modifiers)));
@@ -2207,6 +2282,13 @@ impl UflApp {
                             }
                         });
                     }
+                }
+
+                // PgUp/PgDn step ≈ one viewport of rows (overlap by one), as in GigaMux.
+                if let Some((_, row)) = row_rects.first() {
+                    let row_h = (row.height() + ui.spacing().item_spacing.y).max(1.0);
+                    let rows = (ui.clip_rect().height() / row_h).floor() as usize;
+                    self.list_page_rows = rows.saturating_sub(1).max(1);
                 }
 
                 // Trailing blank absorbs presses for marquee / clear.
