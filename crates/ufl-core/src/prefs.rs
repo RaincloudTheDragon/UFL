@@ -43,6 +43,9 @@ pub struct ConfigRoot {
     /// When true, progress / chatter lines are kept in the Ctrl+J session log.
     #[serde(default)]
     pub verbose: bool,
+    /// Minimizing the main window hides it to the system tray (Windows / Linux). Default on.
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
 }
 
 impl Default for ConfigRoot {
@@ -52,6 +55,7 @@ impl Default for ConfigRoot {
             global_settings: GlobalSettings::default(),
             operation_mode: OperationMode::Flamenco,
             verbose: false,
+            minimize_to_tray: true,
         }
     }
 }
@@ -525,6 +529,7 @@ mod tests {
             },
             operation_mode: OperationMode::Flamenco,
             verbose: false,
+            minimize_to_tray: true,
         };
         save_to_dir(&prefs, &dir).expect("save");
         let on_disk = fs::read_to_string(dir.join("prefs.json")).expect("read disk");
@@ -586,6 +591,7 @@ mod tests {
         assert_eq!(Prefs::default().operation_mode, OperationMode::Flamenco);
         let loaded: Prefs = serde_json::from_str(r#"{"workers":[]}"#).expect("parse");
         assert_eq!(loaded.operation_mode, OperationMode::Flamenco);
+        assert!(loaded.minimize_to_tray);
     }
 
     #[test]

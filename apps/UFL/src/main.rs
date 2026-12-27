@@ -18,6 +18,9 @@ use ufl_core::sheepit;
 use ufl_core::ssh::SshClient;
 use ufl_core::worker::{self, WorkerKind, WorkerSession};
 
+#[cfg(any(windows, target_os = "linux"))]
+mod tray;
+
 fn main() -> eframe::Result<()> {
     // Keep panics and UI errors visible in `cargo run` / debug terminals.
     let prev = std::panic::take_hook();
@@ -447,6 +450,8 @@ struct SettingsDraft {
     share_password_visible: bool,
     /// Ctrl+J session log keeps progress chatter when true.
     verbose: bool,
+    /// Minimizing hides the window to the system tray when true.
+    minimize_to_tray: bool,
 }
 
 impl SettingsDraft {
@@ -487,6 +492,7 @@ impl SettingsDraft {
             },
             share_password_visible: false,
             verbose: prefs.verbose,
+            minimize_to_tray: prefs.minimize_to_tray,
         }
     }
 
@@ -780,6 +786,9 @@ struct UflApp {
     dialog: Option<DialogKind>,
     /// Remote job failure popup (separate so Settings is not clobbered).
     pending_alert: Option<AlertPrompt>,
+    /// System tray icon while `prefs.minimize_to_tray` is on.
+    #[cfg(any(windows, target_os = "linux"))]
+    tray: tray::Tray,
 }
 
 impl UflApp {
@@ -810,6 +819,8 @@ impl UflApp {
             sessions: HashMap::new(),
             dialog: None,
             pending_alert: None,
+            #[cfg(any(windows, target_os = "linux"))]
+            tray: tray::Tray::default(),
         };
         app.select_first_visible();
         app
@@ -1057,6 +1068,7 @@ impl UflApp {
 
     fn apply_settings_ok(&mut self, mut draft: SettingsDraft) {
         self.prefs.verbose = draft.verbose;
+        self.prefs.minimize_to_tray = draft.minimize_to_tray;
         self.prefs.global_settings = draft.into_global_settings();
         self.mark_prefs_dirty();
         self.autosave_prefs();
@@ -1466,6 +1478,11 @@ impl UflApp {
                         ui.checkbox(&mut draft.verbose, "Verbose log (Ctrl+J)")
                             .on_hover_text(
                                 "Keep progress chatter in the session log; outcomes and errors always log",
+                            );
+                        #[cfg(any(windows, target_os = "linux"))]
+                        ui.checkbox(&mut draft.minimize_to_tray, "Minimize to system tray")
+                            .on_hover_text(
+                                "Minimizing hides UFL to the system tray; workers keep running. Click the tray icon to restore, right-click to quit.",
                             );
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -2425,6 +2442,9 @@ impl UflApp {
         // Delete key: remove selection when not typing and no modal is open.
         let wants_text = ui.ctx().egui_wants_keyboard_input();
         let del_pressed = ui.input(|i| i.key_pressed(egui::Key::Delete));
+        // A hidden window can replay the last shown frame's key presses.
+        #[cfg(any(windows, target_os = "linux"))]
+        let del_pressed = del_pressed && !self.tray.hidden();
         if del_pressed
             && !wants_text
             && self.dialog.is_none()
@@ -2666,9 +2686,29 @@ impl UflApp {
 }
 
 impl eframe::App for UflApp {
+    /// Runs every frame and while the window is hidden, so jobs and tray actions keep flowing.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(err) = self.tray.tick(ctx, frame, self.prefs.minimize_to_tray) {
+            self.prefs.minimize_to_tray = false;
+            self.mark_prefs_dirty();
+            self.autosave_prefs();
+            self.set_status(err);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = frame;
+        self.poll_jobs(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_jobs(ui.ctx());
-        self.handle_shortcuts(ui.ctx());
+        // While hidden, egui input still holds the last shown frame's key presses.
+        #[cfg(any(windows, target_os = "linux"))]
+        let hidden = self.tray.hidden();
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let hidden = false;
+        if !hidden {
+            self.handle_shortcuts(ui.ctx());
+        }
 
         egui::Panel::top("ufl_top").show(ui, |ui| {
             ui.horizontal(|ui| {

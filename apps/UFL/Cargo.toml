@@ -14,3 +14,15 @@ path = "src/main.rs"
 ufl-core = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
+
+# System tray for minimize-to-tray. On Linux the ksni backend speaks StatusNotifierItem (KDE Plasma) without GTK.
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
+# Direct hide/restore of the eframe window.
+winit = { version = "0.30", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# KWin scripting over D-Bus: Wayland clients cannot observe minimize or hide/restore their own window.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+# Detect whether the window is running on Wayland.
+raw-window-handle = "0.6"
