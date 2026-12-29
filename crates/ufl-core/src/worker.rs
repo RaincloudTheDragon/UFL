@@ -259,9 +259,15 @@ pub fn start_worker(
         }
         WorkerKind::SheepIt => build_mode_payload(worker, global, kind)?,
     };
-    crate::log::worker(&worker.name, "start: spawning ssh -tt session");
+    // Default `-tt` ties worker life to UFL; opt-in survive uses `-t` so workers can outlive UFL death.
+    let force_pty = !global.workers_survive_ufl_death;
+    let pty_flag = if force_pty { "-tt" } else { "-t" };
+    crate::log::worker(
+        &worker.name,
+        format!("start: spawning ssh {pty_flag} session"),
+    );
     let session = ssh
-        .spawn_session_script(worker, &payload_script)
+        .spawn_session_script(worker, &payload_script, force_pty)
         .map_err(|e| WorkerError::StartFailed {
             status: "session".into(),
             detail: e.to_string(),

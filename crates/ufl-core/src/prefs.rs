@@ -197,6 +197,9 @@ pub struct GlobalSettings {
     /// Share password for `net use`. Sealed to disk as `ufl1:…`; plaintext in memory.
     #[serde(default)]
     pub network_share_password: String,
+    /// When true, Start uses `ssh -t` so workers can keep running after UFL death (Manager may show error until the next Start). Default false forces `-tt` so workers die with UFL.
+    #[serde(default, alias = "workersSurviveOperatorDeath")]
+    pub workers_survive_ufl_death: bool,
 }
 
 fn default_sheepit_jar_urls() -> Vec<String> {
@@ -231,6 +234,7 @@ impl Default for GlobalSettings {
             network_drive_maps: Vec::new(),
             network_share_username: String::new(),
             network_share_password: String::new(),
+            workers_survive_ufl_death: false,
         }
     }
 }
@@ -583,7 +587,20 @@ mod tests {
         assert!(text.contains("flamencoWorkerPath"));
         assert!(text.contains("flamencoTaskTypes"));
         assert!(text.contains("\"operationMode\":\"flamenco\""));
+        assert!(text.contains("workersSurviveUflDeath"));
         assert!(!text.contains("global_settings"));
+    }
+
+    #[test]
+    fn workers_survive_ufl_death_defaults_off() {
+        assert!(!GlobalSettings::default().workers_survive_ufl_death);
+        let loaded: Prefs = serde_json::from_str(r#"{"workers":[]}"#).expect("parse");
+        assert!(!loaded.global_settings.workers_survive_ufl_death);
+        let aliased: Prefs = serde_json::from_str(
+            r#"{"workers":[],"globalSettings":{"workersSurviveOperatorDeath":true}}"#,
+        )
+        .expect("parse alias");
+        assert!(aliased.global_settings.workers_survive_ufl_death);
     }
 
     #[test]

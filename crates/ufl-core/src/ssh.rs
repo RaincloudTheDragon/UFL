@@ -233,13 +233,15 @@ impl SshClient {
         args
     }
 
-    /// Session argv: `-tt` so a PTY is allocated even though UFL pipes ssh stdin (a single `-t` is RequestTTY yes and skips PTY without a local TTY).
-    pub fn session_ssh_args(parts: &SshConnectionParts) -> Vec<String> {
+    /// Session argv. `force_pty` emits `-tt` so a PTY is allocated even though UFL pipes ssh stdin (a single `-t` is RequestTTY yes and skips PTY without a local TTY). When false, keep `-t` so workers can survive UFL death.
+    pub fn session_ssh_args(parts: &SshConnectionParts, force_pty: bool) -> Vec<String> {
         let mut parts = parts.clone();
         parts.request_pty = true;
         let mut args = Self::build_ssh_args(&parts, true);
-        if let Some(flag) = args.iter_mut().find(|a| a.as_str() == "-t") {
-            *flag = "-tt".into();
+        if force_pty {
+            if let Some(flag) = args.iter_mut().find(|a| a.as_str() == "-t") {
+                *flag = "-tt".into();
+            }
         }
         args
     }
@@ -440,17 +442,18 @@ impl SshClient {
         spawn_interactive_ssh(ssh_exe(), &args)
     }
 
-    /// Legacy-style long-lived worker session: `ssh -tt` + PowerShell running `script`.
+    /// Legacy-style long-lived worker session: `ssh -tt` (or `-t` when workers may survive UFL death) + PowerShell running `script`.
     ///
-    /// Does not wait. `-tt` forces a remote PTY despite piped stdin so client death drops the session job and the worker exits. Keeps stdin open so callers can send Ctrl+C (`0x03`) for Flamenco signoff (same as typing Ctrl+C in a WT tab). Uses a sentinel-ended stdin upload so large payloads never hit argv limits and stdin is not closed after the script starts.
+    /// Does not wait. `force_pty` uses `-tt` so client death drops the session job and the worker exits. Keeps stdin open so callers can send Ctrl+C (`0x03`) for Flamenco signoff (same as typing Ctrl+C in a WT tab). Uses a sentinel-ended stdin upload so large payloads never hit argv limits and stdin is not closed after the script starts.
     pub fn spawn_session_script(
         &self,
         worker: &WorkerConfig,
         script: &str,
+        force_pty: bool,
     ) -> Result<SessionChild, SshError> {
         let mut parts = Self::parts_for(worker);
         parts.request_pty = true;
-        let mut args = Self::session_ssh_args(&parts);
+        let mut args = Self::session_ssh_args(&parts, force_pty);
         // Read lines until sentinel (not ReadToEnd) so the SSH stdin pipe stays open for Ctrl+C.
         let wrapper = ps_templates::minify_for_encoded_command(SSH_SESSION_WRAPPER_PS1);
         let encoded = encode_powershell_unicode_base64(&wrapper);
@@ -1021,9 +1024,24 @@ mod tests {
             port: None,
             request_pty: true,
         };
-        let args = SshClient::session_ssh_args(&parts);
+        let args = SshClient::session_ssh_args(&parts, true);
         assert!(args.contains(&"-tt".to_string()));
         assert!(!args.contains(&"-t".to_string()));
+        assert!(!args.contains(&"-T".to_string()));
+    }
+
+    #[test]
+    fn session_ssh_args_survive_ufl_death_keeps_single_t() {
+        // Opt-in survive mode keeps `-t` so piped stdin does not force a PTY and workers can outlive UFL.
+        let parts = SshConnectionParts {
+            host: "h".into(),
+            options: vec![],
+            port: None,
+            request_pty: true,
+        };
+        let args = SshClient::session_ssh_args(&parts, false);
+        assert!(args.contains(&"-t".to_string()));
+        assert!(!args.contains(&"-tt".to_string()));
         assert!(!args.contains(&"-T".to_string()));
     }
 

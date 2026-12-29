@@ -627,6 +627,8 @@ struct SettingsDraft {
     verbose: bool,
     /// Minimizing hides the window to the system tray when true.
     minimize_to_tray: bool,
+    /// When true, Start uses ssh -t so workers can keep running after UFL death.
+    workers_survive_ufl_death: bool,
 }
 
 impl SettingsDraft {
@@ -668,6 +670,7 @@ impl SettingsDraft {
             share_password_visible: false,
             verbose: prefs.verbose,
             minimize_to_tray: prefs.minimize_to_tray,
+            workers_survive_ufl_death: prefs.global_settings.workers_survive_ufl_death,
         }
     }
 
@@ -691,6 +694,7 @@ impl SettingsDraft {
             network_drive_maps: self.network_drive_maps.clone(),
             network_share_username: self.network_share_username.clone(),
             network_share_password,
+            workers_survive_ufl_death: self.workers_survive_ufl_death,
         }
     }
 
@@ -1662,6 +1666,13 @@ impl UflApp {
                             .on_hover_text(
                                 "Minimizing hides UFL to the system tray; workers keep running. Click the tray icon to restore, right-click to quit.",
                             );
+                        ui.checkbox(
+                            &mut draft.workers_survive_ufl_death,
+                            "Survive UFL death",
+                        )
+                        .on_hover_text(
+                            "Start with ssh -t so workers can keep running after UFL exits. Manager may show error until the next Start. Off forces a PTY so workers die with UFL.",
+                        );
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui.button("Cancel").clicked() {
@@ -3116,6 +3127,18 @@ impl eframe::App for UflApp {
                         .clicked()
                     {
                         self.toggle_operation_mode();
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.prefs.global_settings.workers_survive_ufl_death,
+                            "Survive UFL death",
+                        )
+                        .on_hover_text(
+                            "Start with ssh -t so workers can keep running after UFL exits. Manager may show error until the next Start. Off forces a PTY so workers die with UFL.",
+                        )
+                        .changed()
+                    {
+                        self.mark_prefs_dirty();
                     }
                 });
             });
