@@ -271,7 +271,7 @@ enum JobEvent {
 struct OperatorControl {
     /// When false, the farm operator tears down and exits instead of reconnecting.
     desired: AtomicBool,
-    /// App close: skip Manager/cred signoff and hang up the ssh -t PTY.
+    /// App close: skip Manager/cred signoff; hang up ssh and remote-kill leftover workers.
     exiting: AtomicBool,
     /// One-shot Revive while this worker is already desired-online.
     revive: AtomicBool,
@@ -2948,7 +2948,7 @@ impl UflApp {
         }
     }
 
-    /// Fast teardown per live session: hang up the ssh -t PTY. Skip Manager/cred signoff and remote taskkill.
+    /// Fast teardown per live session: hang up the PTY ssh client so the remote worker dies with it. Skip Manager/cred signoff.
     ///
     /// Previously ran the full toolbar Stop, which left the window unresponsive until every signoff poll finished.
     /// Desired-online farm operators are cancelled first so a dying session cannot spawn a reconnect during exit.

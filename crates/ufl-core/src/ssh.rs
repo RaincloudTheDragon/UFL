@@ -233,6 +233,17 @@ impl SshClient {
         args
     }
 
+    /// Session argv: `-tt` so a PTY is allocated even though UFL pipes ssh stdin (a single `-t` is RequestTTY yes and skips PTY without a local TTY).
+    pub fn session_ssh_args(parts: &SshConnectionParts) -> Vec<String> {
+        let mut parts = parts.clone();
+        parts.request_pty = true;
+        let mut args = Self::build_ssh_args(&parts, true);
+        if let Some(flag) = args.iter_mut().find(|a| a.as_str() == "-t") {
+            *flag = "-tt".into();
+        }
+        args
+    }
+
     /// Build `scp` option argv (without local/remote paths).
     pub fn build_scp_args(parts: &SshConnectionParts) -> Vec<String> {
         let mut args = vec![
@@ -429,9 +440,9 @@ impl SshClient {
         spawn_interactive_ssh(ssh_exe(), &args)
     }
 
-    /// Legacy-style long-lived worker session: `ssh -t` + PowerShell running `script`.
+    /// Legacy-style long-lived worker session: `ssh -tt` + PowerShell running `script`.
     ///
-    /// Does not wait. Keeps stdin open so callers can send Ctrl+C (`0x03`) for Flamenco signoff (same as typing Ctrl+C in a WT tab). Uses a sentinel-ended stdin upload so large payloads never hit argv limits and stdin is not closed after the script starts.
+    /// Does not wait. `-tt` forces a remote PTY despite piped stdin so client death drops the session job and the worker exits. Keeps stdin open so callers can send Ctrl+C (`0x03`) for Flamenco signoff (same as typing Ctrl+C in a WT tab). Uses a sentinel-ended stdin upload so large payloads never hit argv limits and stdin is not closed after the script starts.
     pub fn spawn_session_script(
         &self,
         worker: &WorkerConfig,
@@ -439,7 +450,7 @@ impl SshClient {
     ) -> Result<SessionChild, SshError> {
         let mut parts = Self::parts_for(worker);
         parts.request_pty = true;
-        let mut args = Self::build_ssh_args(&parts, true);
+        let mut args = Self::session_ssh_args(&parts);
         // Read lines until sentinel (not ReadToEnd) so the SSH stdin pipe stays open for Ctrl+C.
         let wrapper = ps_templates::minify_for_encoded_command(SSH_SESSION_WRAPPER_PS1);
         let encoded = encode_powershell_unicode_base64(&wrapper);
@@ -452,7 +463,7 @@ impl SshClient {
     }
 }
 
-/// Local `ssh -t` child with stdin held open for PTY Ctrl+C signoff.
+/// Local `ssh -tt` child with stdin held open for PTY Ctrl+C signoff.
 pub struct SessionChild {
     pub child: Child,
     pub stdin: Option<ChildStdin>,
@@ -527,7 +538,7 @@ fn wait_for_session_marker(
 
 /// Spawn ssh without waiting; handshake, upload script via stdin + sentinel; keep stdin open.
 ///
-/// Always `CREATE_NO_WINDOW` on Windows; no artist-visible console. App exit hangs up by closing this ssh -t child so the remote PTY drops.
+/// Always `CREATE_NO_WINDOW` on Windows; no artist-visible console. App exit hangs up by closing this ssh -tt child so the remote PTY drops.
 fn spawn_session_ssh(exe: &str, args: &[String], stdin_text: &str) -> Result<SessionChild, SshError> {
     // Windows ConPTY ReadLine wants CRLF; bare LF can make the wrapper mis-parse or exit early on some hosts.
     let body = stdin_text.replace("\r\n", "\n").replace('\r', "\n");
@@ -537,7 +548,7 @@ fn spawn_session_ssh(exe: &str, args: &[String], stdin_text: &str) -> Result<Ses
     }
     upload.push_str("__UFL_SCRIPT_END__\r\n");
 
-    // One retry: some hosts drop the first ssh -t right after a prior cleanup session.
+    // One retry: some hosts drop the first ssh -tt right after a prior cleanup session.
     let mut last_err = SshError::CommandFailed {
         exit_code: -1,
         detail: "SSH worker session exited immediately (remote script failed to stay up)".into(),
@@ -997,6 +1008,22 @@ mod tests {
         };
         let args = SshClient::build_ssh_args(&parts, true);
         assert!(args.contains(&"-t".to_string()));
+        assert!(!args.contains(&"-tt".to_string()));
+        assert!(!args.contains(&"-T".to_string()));
+    }
+
+    #[test]
+    fn session_ssh_args_force_pty_without_local_tty() {
+        // Piped session stdin is not a TTY; -tt is RequestTTY force so disconnect still kills the remote tree.
+        let parts = SshConnectionParts {
+            host: "h".into(),
+            options: vec![],
+            port: None,
+            request_pty: true,
+        };
+        let args = SshClient::session_ssh_args(&parts);
+        assert!(args.contains(&"-tt".to_string()));
+        assert!(!args.contains(&"-t".to_string()));
         assert!(!args.contains(&"-T".to_string()));
     }
 

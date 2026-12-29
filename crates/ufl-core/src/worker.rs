@@ -43,7 +43,7 @@ impl WorkerKind {
     }
 }
 
-/// Live local `ssh -t` child that owns the remote worker (legacy WT-tab equivalent).
+/// Live local `ssh -tt` child that owns the remote worker (legacy WT-tab equivalent).
 pub struct WorkerSession {
     child: Child,
     stdin: Option<std::process::ChildStdin>,
@@ -61,7 +61,7 @@ impl WorkerSession {
         self.child.id()
     }
 
-    /// Exit code if the local `ssh -t` child has died; `None` while the session is still up.
+    /// Exit code if the local `ssh -tt` child has died; `None` while the session is still up.
     ///
     /// A wait error is treated as death (`-1`) so the farm operator can reconnect instead of hanging on a wedged handle.
     pub fn poll_exit(&mut self) -> Option<i32> {
@@ -98,11 +98,24 @@ impl WorkerSession {
         Ok(())
     }
 
-    /// Hang up the remote PTY like closing a legacy terminal tab: drop stdin, then close local ssh.
+    /// Hang up the local ssh -tt client: drop stdin, then kill the ssh process tree.
     ///
-    /// OpenSSH with `-t` tears down the remote console when this client exits, so Flamenco/SheepIt on that PTY get the hangup.
+    /// Closing this PTY session ends the remote shell, so the worker tree dies with the client.
     pub fn hangup(&mut self) -> Result<(), WorkerError> {
-        self.kill()
+        self.stdin = None;
+        #[cfg(windows)]
+        {
+            let pid = self.child.id();
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        Ok(())
     }
 
     /// Wrap an already-spawned child (unit tests for session liveness).
@@ -207,7 +220,7 @@ fn build_mode_payload(
     }
 }
 
-/// Start a legacy-style session: one long-lived `ssh -t` running the mode payload.
+/// Start a legacy-style session: one long-lived `ssh -tt` running the mode payload.
 ///
 /// This is a single attempt. The UI farm operator retries until Stop clears desired-online.
 pub fn start_worker(
@@ -246,7 +259,7 @@ pub fn start_worker(
         }
         WorkerKind::SheepIt => build_mode_payload(worker, global, kind)?,
     };
-    crate::log::worker(&worker.name, "start: spawning ssh -t session");
+    crate::log::worker(&worker.name, "start: spawning ssh -tt session");
     let session = ssh
         .spawn_session_script(worker, &payload_script)
         .map_err(|e| WorkerError::StartFailed {
@@ -263,7 +276,7 @@ pub fn start_worker(
     Ok(WorkerSession::from_session_child(session))
 }
 
-/// Best-effort remote cleanup with a hard cap so a wedged SSH host cannot pin Start.
+/// Best-effort remote cleanup with a hard cap so a wedged SSH host cannot pin Start or exit.
 fn orphan_cleanup_capped(worker: &WorkerConfig, kind: WorkerKind, cap: Duration, timeout_log: &str) {
     let cleanup_worker = worker.clone();
     let (tx, rx) = mpsc::channel();
@@ -326,15 +339,14 @@ pub fn stop_worker(
     Ok(())
 }
 
-/// App close: hang up the live `ssh -t` PTY. Skip remote taskkill, Manager poll, and cred-signoff.
+/// App close: hang up the live PTY session so the remote worker dies with ssh. Skip Manager poll and cred-signoff.
 ///
-/// Closing the session is the legacy tab-close hangup. Next Start already clears Manager `error` and runs orphan cleanup. Toolbar Stop still uses [`stop_worker`].
+/// Next Start still clears Manager `error` and orphan-cleans leftovers. Toolbar Stop still uses [`stop_worker`].
 pub fn teardown_worker_on_exit(
     worker: &WorkerConfig,
-    kind: WorkerKind,
+    _kind: WorkerKind,
     mut session: Option<WorkerSession>,
 ) -> Result<(), WorkerError> {
-    let _ = kind;
     if let Some(ref mut s) = session {
         crate::log::worker(
             &worker.name,
@@ -704,7 +716,8 @@ mod tests {
 
     #[test]
     fn exit_teardown_hangs_up_session_without_manager_poll() {
-        // App close hangs up the live ssh -t PTY; Manager/cred signoff and taskkill stay on toolbar Stop / next Start.
+        // App close hangs up local ssh so the PTY session dies; Manager/cred signoff stay on toolbar Stop / next Start.
+        assert!(ORPHAN_CLEANUP_PS1.contains("taskkill"));
         let mut cmd = if cfg!(windows) {
             let mut c = std::process::Command::new("cmd");
             c.args(["/C", "ping -n 20 127.0.0.1 >nul"]);

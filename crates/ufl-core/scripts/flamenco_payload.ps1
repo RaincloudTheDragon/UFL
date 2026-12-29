@@ -1,4 +1,4 @@
-# Flamenco worker Start payload: map drives, then run flamenco-worker under ssh -t.
+# Flamenco worker Start payload: map drives, then run flamenco-worker under ssh -tt.
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -90,8 +90,7 @@ try {
         & chmod +x -- $exePath 2>$null
     }
     Write-UflLog ("Starting @@WORKER_EXE@@ in $workerPath")
-    # Start-Process -NoNewWindow -Wait: stable under ssh -t (plain `&` exited immediately on some hosts).
-    # Orphans on hard ssh kill are handled by Stop: remote taskkill + cred sign-off before local ssh teardown.
+    # Start-Process -NoNewWindow -Wait: stable under ssh -tt (plain `&` exited immediately on some hosts). Stay in the PTY session job so client death kills this worker.
     $workerProcess = Start-Process -FilePath $exePath -WorkingDirectory $workerPath -NoNewWindow -PassThru -Wait
     $exitCode = $workerProcess.ExitCode
     Write-UflLog ("Flamenco worker exited with code $exitCode")

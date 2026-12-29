@@ -463,7 +463,7 @@ pub fn deploy_flamenco_yaml(
     Ok(())
 }
 
-/// Force-kill leftovers, redeploy YAML, start a new legacy ssh -t session.
+/// Force-kill leftovers, redeploy YAML, start a new legacy ssh -tt session.
 pub fn revive_flamenco_worker(
     ssh: &SshClient,
     worker: &WorkerConfig,

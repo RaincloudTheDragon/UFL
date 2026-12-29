@@ -1,4 +1,4 @@
-# SheepIt worker Start payload: ensure JAR, then run java client under ssh -t.
+# SheepIt worker Start payload: ensure JAR, then run java client under ssh -tt.
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 
