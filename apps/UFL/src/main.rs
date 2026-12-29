@@ -3196,7 +3196,7 @@ mod tests {
         };
         control.desired.store(false, Ordering::SeqCst);
         assert!(!control.desired.load(Ordering::SeqCst));
-        // Toolbar Stop leaves exiting false so the operator still runs full stop_worker.
+        // Toolbar Stop leaves exiting false so the operator still runs stop_worker.
         assert!(!control.exiting.load(Ordering::SeqCst));
     }
 

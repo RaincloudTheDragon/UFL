@@ -296,9 +296,9 @@ fn orphan_cleanup_capped(worker: &WorkerConfig, kind: WorkerKind, cap: Duration,
     }
 }
 
-/// Manager API offline from the control PC, then tear down ssh + force leftovers.
+/// Toolbar Stop. Default PTY mode hangs up the session so the worker dies with ssh. Survive-UFL-death mode still runs Manager offline, remote taskkill, and cred-signoff because hangup can leave the worker running.
 ///
-/// Flamenco sequence: [`manager_signoff_local`] → [`orphan_cleanup`] (remote `taskkill` of flamenco-worker) → [`remote_cred_signoff`] → local ssh kill. Used by toolbar Stop so the worker goes offline while UFL stays open.
+/// Full Flamenco sequence: [`manager_signoff_local`] → [`orphan_cleanup`] (remote `taskkill` of flamenco-worker) → [`remote_cred_signoff`] → local ssh kill.
 pub fn stop_worker(
     ssh: &SshClient,
     worker: &WorkerConfig,
@@ -307,6 +307,20 @@ pub fn stop_worker(
     mut session: Option<WorkerSession>,
 ) -> Result<(), WorkerError> {
     ensure_worker_ready(worker, kind)?;
+    if !global.workers_survive_ufl_death {
+        // Forced PTY: closing ssh ends the remote tree. Next Start still clears Manager `error`.
+        if let Some(ref mut s) = session {
+            crate::log::worker(
+                &worker.name,
+                format!("stop: hanging up ssh session pid {}", s.pid()),
+            );
+            let _ = s.hangup();
+        } else {
+            crate::log::worker(&worker.name, "stop: remote process cleanup");
+            let _ = orphan_cleanup(ssh, worker, kind);
+        }
+        return Ok(());
+    }
     if kind == WorkerKind::Flamenco {
         // 1) Ask Manager for offline while the worker is still connected (IPv4-forced).
         crate::log::worker(&worker.name, "stop: Manager offline (local API, IPv4)");
@@ -347,7 +361,7 @@ pub fn stop_worker(
 
 /// App close: hang up the live PTY session so the remote worker dies with ssh. Skip Manager poll and cred-signoff.
 ///
-/// Next Start still clears Manager `error` and orphan-cleans leftovers. Toolbar Stop still uses [`stop_worker`].
+/// Next Start still clears Manager `error` and orphan-cleans leftovers. Toolbar Stop uses [`stop_worker`] (hangup in default PTY mode; full signoff when workers survive UFL death).
 pub fn teardown_worker_on_exit(
     worker: &WorkerConfig,
     _kind: WorkerKind,
@@ -722,7 +736,7 @@ mod tests {
 
     #[test]
     fn exit_teardown_hangs_up_session_without_manager_poll() {
-        // App close hangs up local ssh so the PTY session dies; Manager/cred signoff stay on toolbar Stop / next Start.
+        // App close hangs up local ssh so the PTY session dies; survive-UFL-death Stop still does Manager/cred signoff.
         assert!(ORPHAN_CLEANUP_PS1.contains("taskkill"));
         let mut cmd = if cfg!(windows) {
             let mut c = std::process::Command::new("cmd");
@@ -769,6 +783,52 @@ mod tests {
         session = WorkerSession::from_child(child);
         session.hangup().expect("hangup");
         assert!(session.poll_exit().is_some());
+    }
+
+    #[test]
+    fn default_stop_hangs_up_session_without_manager_poll() {
+        // Default PTY Stop hangs up local ssh and must not wait on Manager/SSH signoff.
+        let child = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "ping -n 20 127.0.0.1 >nul"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn sleeper")
+        } else {
+            std::process::Command::new("sleep")
+                .arg("20")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn sleeper")
+        };
+        let session = WorkerSession::from_child(child);
+        let worker = WorkerConfig {
+            id: 0,
+            name: "default-stop-test".into(),
+            enabled: true,
+            ssh: crate::prefs::SshConfig {
+                host: "stop-test".into(),
+                ..crate::prefs::SshConfig::default()
+            },
+            worker_types: crate::prefs::WorkerTypeConfig {
+                flamenco: Some(crate::prefs::FlamencoConfig::default()),
+                sheepit: None,
+            },
+        };
+        let started = Instant::now();
+        stop_worker(
+            &SshClient::new(),
+            &worker,
+            &GlobalSettings::default(),
+            WorkerKind::Flamenco,
+            Some(session),
+        )
+        .expect("stop");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
