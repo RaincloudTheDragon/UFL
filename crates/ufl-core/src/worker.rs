@@ -61,18 +61,31 @@ impl WorkerSession {
         self.child.id()
     }
 
+    /// Exit code if the local `ssh -t` child has died; `None` while the session is still up.
+    ///
+    /// A wait error is treated as death (`-1`) so the farm operator can reconnect instead of hanging on a wedged handle.
+    pub fn poll_exit(&mut self) -> Option<i32> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                self.stdin = None;
+                Some(status.code().unwrap_or(-1))
+            }
+            Ok(None) => None,
+            Err(_) => {
+                self.stdin = None;
+                Some(-1)
+            }
+        }
+    }
+
     /// Wait briefly for the remote side to exit on its own (after Manager offline).
     pub fn wait_brief(&mut self) -> bool {
         let deadline = Instant::now() + SESSION_DRAIN_WAIT;
         while Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) => {
-                    self.stdin = None;
-                    return true;
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(50)),
-                Err(_) => break,
+            if self.poll_exit().is_some() {
+                return true;
             }
+            thread::sleep(Duration::from_millis(50));
         }
         false
     }
@@ -83,6 +96,15 @@ impl WorkerSession {
         let _ = self.child.kill();
         let _ = self.child.wait();
         Ok(())
+    }
+
+    /// Wrap an already-spawned child (unit tests for session liveness).
+    #[cfg(test)]
+    fn from_child(child: Child) -> Self {
+        Self {
+            child,
+            stdin: None,
+        }
     }
 
     /// Release without killing; used on app exit so a detached helper can wait for Manager offline first.
@@ -179,6 +201,8 @@ fn build_mode_payload(
 }
 
 /// Start a legacy-style session: one long-lived `ssh -t` running the mode payload.
+///
+/// This is a single attempt. The UI farm operator retries until Stop clears desired-online.
 pub fn start_worker(
     ssh: &SshClient,
     worker: &WorkerConfig,
@@ -602,6 +626,39 @@ mod tests {
         assert!(ORPHAN_CLEANUP_PS1.contains("Orphan cleanup done"));
         assert!(MANAGER_SIGNOFF_PS1.contains("manager_signoff"));
         let _ = std::any::type_name::<WorkerSession>();
+    }
+
+    #[test]
+    fn poll_exit_none_while_child_running_then_code_after_exit() {
+        // Spawn a short local process so liveness does not need a real SSH host.
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "ping -n 3 127.0.0.1 >nul"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("2");
+            c
+        };
+        let child = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleeper");
+        let mut session = WorkerSession::from_child(child);
+        assert!(session.poll_exit().is_none(), "child should still be running");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut code = None;
+        while Instant::now() < deadline {
+            if let Some(c) = session.poll_exit() {
+                code = Some(c);
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(code, Some(0));
+        assert_eq!(session.poll_exit(), Some(0));
     }
 
     #[test]

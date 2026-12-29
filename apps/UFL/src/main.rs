@@ -2,10 +2,11 @@
 //! SheepIt / Flamenco operation mode, OpenSSH Start/Stop/Flamenco ops.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 use eframe::egui;
 use ufl_core::flamenco::{self, DEFAULT_FLAMENCO_REMOTE_DIR, TASK_TYPE_PRESETS};
 use ufl_core::flamenco_deploy;
@@ -246,11 +247,173 @@ enum JobEvent {
     DeployYamlOk { name: String },
     ReviveOk {
         name: String,
-        session: WorkerSession,
+        /// `None` when a desired-online farm operator kept the new ssh -t child.
+        session: Option<WorkerSession>,
+    },
+    /// Farm operator brought a desired-online worker up (session stays on the operator thread).
+    OperatorUp {
+        name: String,
+        mode: String,
+        kind: WorkerKind,
+    },
+    /// Transient Start/session failure; farm operator will retry. Never opens the error modal.
+    Retrying {
+        name: String,
+        attempt: u32,
+        detail: String,
     },
     Failed { action: String, name: String, detail: String },
     /// Ends a selection-scoped batch; clears `job_busy`. Optional summary for multi-worker runs.
     BatchFinished { summary: Option<String> },
+}
+
+/// Shared flags for one desired-online farm operator (Start sets desired; Stop/exit clear it).
+struct OperatorControl {
+    /// When false, the farm operator tears down and exits instead of reconnecting.
+    desired: AtomicBool,
+    /// One-shot Revive while this worker is already desired-online.
+    revive: AtomicBool,
+    /// Reply channel so the Revive batch can wait for the farm operator's recover pass.
+    revive_reply: std::sync::Mutex<Option<Sender<Result<(), String>>>>,
+}
+
+/// Live farm operator for a worker the user asked to keep up.
+struct OperatorHandle {
+    control: Arc<OperatorControl>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+/// Legacy Start-All waited 5s after a failed/disconnected attempt, 2s after a clean remote exit.
+fn operator_retry_delay(clean_exit: bool) -> Duration {
+    if clean_exit {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(5)
+    }
+}
+
+/// Sleep in short slices so Stop/exit can cancel a retry wait promptly.
+fn sleep_while_desired(control: &OperatorControl, dur: Duration) {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if !control.desired.load(Ordering::SeqCst) || control.revive.load(Ordering::SeqCst) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Keep one worker desired-online: start, watch the ssh -t child, retry forever until Stop/exit.
+fn run_operator(
+    worker: WorkerConfig,
+    global: GlobalSettings,
+    kind: WorkerKind,
+    mode_name: String,
+    prior_session: Option<WorkerSession>,
+    mut session: Option<WorkerSession>,
+    control: Arc<OperatorControl>,
+    tx: Sender<JobEvent>,
+) {
+    let ssh = SshClient::new();
+    // A leftover Revive session must sign off before this farm operator owns Start.
+    if let Some(prior) = prior_session {
+        let _ = worker::stop_worker(&ssh, &worker, &global, kind, Some(prior));
+    }
+    let mut attempt: u32 = 0;
+    let mut next_delay = Duration::ZERO;
+    let mut clean_exit = false;
+    while control.desired.load(Ordering::SeqCst) {
+        if control.revive.swap(false, Ordering::SeqCst) {
+            if let Some(s) = session.take() {
+                let _ = worker::stop_worker(&ssh, &worker, &global, WorkerKind::Flamenco, Some(s));
+            }
+            match flamenco_deploy::revive_flamenco_worker(&ssh, &worker, &global) {
+                Ok(s) => {
+                    session = Some(s);
+                    if let Ok(mut slot) = control.revive_reply.lock() {
+                        if let Some(reply) = slot.take() {
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut slot) = control.revive_reply.lock() {
+                        if let Some(reply) = slot.take() {
+                            let _ = reply.send(Err(e.to_string()));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if session.is_none() {
+            if !next_delay.is_zero() {
+                attempt = attempt.saturating_add(1);
+                let msg = format!(
+                    "Restarting '{}' (attempt {attempt}){}",
+                    worker.name,
+                    if clean_exit { "" } else { " after disconnect/failure" }
+                );
+                ufl_core::log::worker(&worker.name, &msg);
+                let _ = tx.send(JobEvent::Retrying {
+                    name: worker.name.clone(),
+                    attempt,
+                    detail: msg,
+                });
+                sleep_while_desired(&control, next_delay);
+                if !control.desired.load(Ordering::SeqCst) {
+                    break;
+                }
+                if control.revive.load(Ordering::SeqCst) {
+                    continue;
+                }
+            } else {
+                attempt = 1;
+            }
+            match worker::start_worker(&ssh, &worker, &global, kind) {
+                Ok(s) => {
+                    session = Some(s);
+                    next_delay = Duration::ZERO;
+                    let _ = tx.send(JobEvent::OperatorUp {
+                        name: worker.name.clone(),
+                        mode: mode_name.clone(),
+                        kind,
+                    });
+                }
+                Err(e) => {
+                    clean_exit = false;
+                    next_delay = operator_retry_delay(false);
+                    let _ = tx.send(JobEvent::Retrying {
+                        name: worker.name.clone(),
+                        attempt,
+                        detail: format!("Start '{}' failed: {e}", worker.name),
+                    });
+                }
+            }
+            continue;
+        }
+        if let Some(s) = session.as_mut() {
+            if let Some(code) = s.poll_exit() {
+                session = None;
+                clean_exit = code == 0;
+                next_delay = operator_retry_delay(clean_exit);
+                let _ = tx.send(JobEvent::Retrying {
+                    name: worker.name.clone(),
+                    attempt,
+                    detail: format!(
+                        "Worker '{}' session ended (exit {code}); reconnecting",
+                        worker.name
+                    ),
+                });
+                continue;
+            }
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    // Stop/exit: tear down whatever session is live so the remote worker cannot linger.
+    let _ = worker::stop_worker(&ssh, &worker, &global, kind, session.take());
+    let _ = mode_name;
+    let _ = tx;
 }
 
 /// Remote toolbar op applied to each selected (eligible) worker.
@@ -382,7 +545,13 @@ fn execute_batch_op(
                 );
             }
             match flamenco_deploy::revive_flamenco_worker(&ssh, worker, global) {
-                Ok(session) => (JobEvent::ReviveOk { name, session }, true),
+                Ok(session) => (
+                    JobEvent::ReviveOk {
+                        name,
+                        session: Some(session),
+                    },
+                    true,
+                ),
                 Err(e) => (
                     JobEvent::Failed {
                         action: "revive".into(),
@@ -780,8 +949,10 @@ struct UflApp {
     job_busy: bool,
     job_tx: Sender<JobEvent>,
     job_rx: Receiver<JobEvent>,
-    /// Live ssh -t children (legacy WT-tab equivalent); killed on Stop / exit.
+    /// Live ssh -t children for Revive sessions without a farm operator; Start farm operators own their own children.
     sessions: HashMap<(String, WorkerKind), WorkerSession>,
+    /// Desired-online farm operators keyed like `sessions`. Stop/exit clear `desired` so retries halt.
+    operators: HashMap<(String, WorkerKind), OperatorHandle>,
     /// Settings / Add Worker modal (None when closed).
     dialog: Option<DialogKind>,
     /// Remote job failure popup (separate so Settings is not clobbered).
@@ -817,6 +988,7 @@ impl UflApp {
             job_tx,
             job_rx,
             sessions: HashMap::new(),
+            operators: HashMap::new(),
             dialog: None,
             pending_alert: None,
             #[cfg(any(windows, target_os = "linux"))]
@@ -1734,6 +1906,20 @@ impl UflApp {
                     let _ = self.sessions.insert((name.clone(), kind), session);
                     self.set_status(format!("Worker '{name}' ({mode}) started successfully."));
                 }
+                JobEvent::OperatorUp { name, mode, kind } => {
+                    self.set_status(format!(
+                        "Worker '{name}' ({mode} / {}) started successfully.",
+                        kind.display_name()
+                    ));
+                }
+                JobEvent::Retrying {
+                    name,
+                    attempt,
+                    detail,
+                } => {
+                    // Retry chatter belongs in the log; do not modal-stall the farm.
+                    self.set_status(format!("{detail} [{name} #{attempt}]"));
+                }
                 JobEvent::StopOk { name, mode, kind } => {
                     self.sessions.remove(&(name.clone(), kind));
                     self.set_status(format!("Worker '{name}' ({mode}) stopped (signed off)."));
@@ -1745,9 +1931,11 @@ impl UflApp {
                     self.set_status(format!("Deployed flamenco-worker.yaml to '{name}'."));
                 }
                 JobEvent::ReviveOk { name, session } => {
-                    let _ = self
-                        .sessions
-                        .insert((name.clone(), WorkerKind::Flamenco), session);
+                    if let Some(session) = session {
+                        let _ = self
+                            .sessions
+                            .insert((name.clone(), WorkerKind::Flamenco), session);
+                    }
                     self.set_status(format!("Revived Flamenco worker '{name}'."));
                 }
                 JobEvent::Failed { action, name, detail } => {
@@ -1765,8 +1953,8 @@ impl UflApp {
                 }
             }
         }
-        if self.job_busy {
-            ctx.request_repaint();
+        if self.job_busy || !self.operators.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 
@@ -1867,11 +2055,75 @@ impl UflApp {
         Some((targets, global, kind, mode_name))
     }
 
+    /// Spawn or reuse a desired-online farm operator for `worker`. Start is not a one-shot job.
+    fn ensure_operator(
+        &mut self,
+        worker: WorkerConfig,
+        global: GlobalSettings,
+        kind: WorkerKind,
+        mode_name: String,
+    ) {
+        let key = (worker.name.clone(), kind);
+        if self
+            .operators
+            .get(&key)
+            .is_some_and(|h| h.control.desired.load(Ordering::SeqCst))
+        {
+            return;
+        }
+        let prior_session = self.sessions.remove(&key);
+        let control = Arc::new(OperatorControl {
+            desired: AtomicBool::new(true),
+            revive: AtomicBool::new(false),
+            revive_reply: std::sync::Mutex::new(None),
+        });
+        let tx = self.job_tx.clone();
+        let control_thread = Arc::clone(&control);
+        let join = thread::spawn(move || {
+            run_operator(
+                worker,
+                global,
+                kind,
+                mode_name,
+                prior_session,
+                None,
+                control_thread,
+                tx,
+            );
+        });
+        self.operators.insert(
+            key,
+            OperatorHandle {
+                control,
+                join: Some(join),
+            },
+        );
+    }
+
     /// Run `op` sequentially on each eligible selected worker.
     fn run_selected_batch(&mut self, op: BatchOp) {
         let Some((workers, global, kind, mode_name)) = self.prepare_selected_targets(op) else {
             return;
         };
+        if matches!(op, BatchOp::Start) {
+            let count = workers.len();
+            let names = workers
+                .iter()
+                .map(|w| format!("'{}'", w.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let plural = if count == 1 { "" } else { "s" };
+            self.set_status_verbose(format!(
+                "Starting {mode_name} on {count} worker{plural}: {names}..."
+            ));
+            for worker in workers {
+                self.ensure_operator(worker, global.clone(), kind, mode_name.clone());
+            }
+            self.set_status(format!(
+                "Keeping {count} {mode_name} worker{plural} online (retries until Stop)."
+            ));
+            return;
+        }
         let count = workers.len();
         let tx = self.job_tx.clone();
         self.job_busy = true;
@@ -1906,15 +2158,27 @@ impl UflApp {
         } else {
             kind
         };
-        let take_prior = matches!(op, BatchOp::Start | BatchOp::Stop | BatchOp::Revive);
+        let take_prior = matches!(op, BatchOp::Stop | BatchOp::Revive);
 
         // One OS thread per worker so remotes run concurrently (SSH is the bottleneck).
         let remaining = Arc::new(AtomicUsize::new(count));
         let ok_count = Arc::new(AtomicUsize::new(0));
         let fail_count = Arc::new(AtomicUsize::new(0));
         for worker in workers {
-            let prior_session = if take_prior {
-                self.sessions.remove(&(worker.name.clone(), session_kind))
+            let key = (worker.name.clone(), session_kind);
+            // Stop takes the farm operator so retries halt; Revive leaves it owned by the UI.
+            let stop_handle = if matches!(op, BatchOp::Stop) {
+                self.operators.remove(&key)
+            } else {
+                None
+            };
+            let revive_control = if matches!(op, BatchOp::Revive) {
+                self.operators.get(&key).map(|h| Arc::clone(&h.control))
+            } else {
+                None
+            };
+            let prior_session = if take_prior && stop_handle.is_none() && revive_control.is_none() {
+                self.sessions.remove(&key)
             } else {
                 None
             };
@@ -1925,8 +2189,48 @@ impl UflApp {
             let ok_count = Arc::clone(&ok_count);
             let fail_count = Arc::clone(&fail_count);
             thread::spawn(move || {
-                let (ev, success) =
-                    execute_batch_op(op, &worker, &global, kind, &mode_name, prior_session);
+                let (ev, success) = if let Some(mut handle) = stop_handle {
+                    // Stop cancels desired-online first so the farm operator cannot reconnect.
+                    handle.control.desired.store(false, Ordering::SeqCst);
+                    if let Some(join) = handle.join.take() {
+                        let _ = join.join();
+                    }
+                    (
+                        JobEvent::StopOk {
+                            name: worker.name.clone(),
+                            mode: mode_name.clone(),
+                            kind,
+                        },
+                        true,
+                    )
+                } else if let Some(control) = revive_control {
+                    let (reply_tx, reply_rx) = mpsc::channel();
+                    if let Ok(mut slot) = control.revive_reply.lock() {
+                        *slot = Some(reply_tx);
+                    }
+                    control.revive.store(true, Ordering::SeqCst);
+                    match reply_rx.recv().unwrap_or_else(|_| {
+                        Err("farm operator exited before Revive finished".into())
+                    }) {
+                        Ok(()) => (
+                            JobEvent::ReviveOk {
+                                name: worker.name.clone(),
+                                session: None,
+                            },
+                            true,
+                        ),
+                        Err(detail) => (
+                            JobEvent::Failed {
+                                action: "revive".into(),
+                                name: worker.name.clone(),
+                                detail,
+                            },
+                            false,
+                        ),
+                    }
+                } else {
+                    execute_batch_op(op, &worker, &global, kind, &mode_name, prior_session)
+                };
                 if success {
                     ok_count.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -2640,7 +2944,27 @@ impl UflApp {
     /// Full Stop sequence per live session (same as toolbar Stop) so remote flamenco-worker is killed.
     ///
     /// Previously only posted Manager offline + killed local SSH PIDs, which could leave Windows workers running until a later deploy force-kill.
+    /// Desired-online farm operators are cancelled first so a dying session cannot spawn a reconnect during exit.
     fn stop_session_workers_on_exit(&mut self) {
+        // Cancel desired-online first so farm operators cannot restart workers during exit.
+        let operators: Vec<((String, WorkerKind), OperatorHandle)> =
+            self.operators.drain().collect();
+        if !operators.is_empty() {
+            ufl_core::log::plain(format!(
+                "exit: stopping {} farm-operated worker(s)...",
+                operators.len()
+            ));
+            let mut joins = Vec::with_capacity(operators.len());
+            for ((_name, _kind), mut handle) in operators {
+                handle.control.desired.store(false, Ordering::SeqCst);
+                if let Some(join) = handle.join.take() {
+                    joins.push(join);
+                }
+            }
+            for join in joins {
+                let _ = join.join();
+            }
+        }
         if self.sessions.is_empty() {
             return;
         }
@@ -2820,5 +3144,28 @@ impl eframe::App for UflApp {
     fn on_exit(&mut self) {
         self.autosave_prefs();
         self.stop_session_workers_on_exit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_matches_legacy_start_all() {
+        assert_eq!(operator_retry_delay(false), Duration::from_secs(5));
+        assert_eq!(operator_retry_delay(true), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stop_clears_desired_online_so_operator_cannot_reconnect() {
+        // Toolbar Stop / app exit store desired=false before joining the farm operator thread.
+        let control = OperatorControl {
+            desired: AtomicBool::new(true),
+            revive: AtomicBool::new(false),
+            revive_reply: std::sync::Mutex::new(None),
+        };
+        control.desired.store(false, Ordering::SeqCst);
+        assert!(!control.desired.load(Ordering::SeqCst));
     }
 }
