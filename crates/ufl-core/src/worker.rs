@@ -255,7 +255,10 @@ pub fn start_worker(
         })?;
     crate::log::worker(
         &worker.name,
-        format!("start: session up (local ssh pid {})", session.child.id()),
+        format!(
+            "start: payload ready (local ssh pid {})",
+            session.child.id()
+        ),
     );
     Ok(WorkerSession::from_session_child(session))
 }

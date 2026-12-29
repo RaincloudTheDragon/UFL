@@ -19,6 +19,7 @@ function Write-UflLog([string]$Message) {
 }
 
 Write-UflLog 'Payload script starting...'
+Write-Output 'UFL_PAYLOAD_READY'
 try {
     $driveMaps = @@DRIVE_MAPS@@
     $shareUser = @@SHARE_USER@@

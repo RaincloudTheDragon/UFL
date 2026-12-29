@@ -3,10 +3,11 @@
 //! Uses system `ssh` / `scp` with `ServerAliveInterval`; parses per-worker `ssh.args`.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,6 +28,12 @@ const SSH_SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 const SSH_CONNECT_TIMEOUT_SECS: &str = "5";
 /// SCP of worker binaries can take longer on a slow link; still must not wait forever.
 const SCP_CAPTURE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Remote session wrapper prints this before reading the payload so early stdin is not lost on ConPTY.
+const SESSION_WRAPPER_READY: &str = "UFL_SESSION_READY";
+/// Payload prints this as soon as it starts; ssh staying up is not enough to call Start successful.
+const PAYLOAD_READY: &str = "UFL_PAYLOAD_READY";
+const SESSION_WRAPPER_WAIT: Duration = Duration::from_secs(15);
+const PAYLOAD_READY_WAIT: Duration = Duration::from_secs(20);
 
 /// Parsed SSH target from `WorkerConfig.ssh.host` + `ssh.args`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,7 +458,74 @@ pub struct SessionChild {
     pub stdin: Option<ChildStdin>,
 }
 
-/// Spawn ssh without waiting; upload script via stdin + sentinel; keep stdin open.
+/// Drain a session pipe and report handshake markers; keep reading so a full buffer cannot stall ssh.
+fn drain_session_pipe(pipe: Option<impl Read + Send + 'static>, markers: mpsc::Sender<String>) {
+    thread::spawn(move || {
+        let Some(pipe) = pipe else {
+            return;
+        };
+        let mut reader = BufReader::new(pipe);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if line.contains(SESSION_WRAPPER_READY) {
+                        let _ = markers.send(SESSION_WRAPPER_READY.to_string());
+                    }
+                    if line.contains(PAYLOAD_READY) {
+                        let _ = markers.send(PAYLOAD_READY.to_string());
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+/// Wait until `want` appears on the session pipes, or the ssh child dies / the cap expires.
+fn wait_for_session_marker(
+    child: &mut Child,
+    rx: &mpsc::Receiver<String>,
+    want: &str,
+    timeout: Duration,
+    saw_payload: &mut bool,
+) -> Result<(), SshError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Err(SshError::CommandFailed {
+                exit_code: status.code().unwrap_or(-1),
+                detail: "SSH worker session exited immediately (remote script failed to stay up)"
+                    .into(),
+            });
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SshError::CommandFailed {
+                exit_code: -1,
+                detail: format!("SSH session produced no {want} in {}s", timeout.as_secs()),
+            });
+        }
+        match rx.recv_timeout(Duration::from_millis(50).min(left)) {
+            Ok(got) if got == want => return Ok(()),
+            Ok(got) if got == PAYLOAD_READY => *saw_payload = true,
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(SshError::CommandFailed {
+                    exit_code: -1,
+                    detail: "SSH session output closed before payload ready".into(),
+                });
+            }
+        }
+    }
+}
+
+/// Spawn ssh without waiting; handshake, upload script via stdin + sentinel; keep stdin open.
 ///
 /// Always `CREATE_NO_WINDOW` on Windows; no artist-visible console. App exit hangs up by closing this ssh -t child so the remote PTY drops.
 fn spawn_session_ssh(exe: &str, args: &[String], stdin_text: &str) -> Result<SessionChild, SshError> {
@@ -464,14 +538,17 @@ fn spawn_session_ssh(exe: &str, args: &[String], stdin_text: &str) -> Result<Ses
     upload.push_str("__UFL_SCRIPT_END__\r\n");
 
     // One retry: some hosts drop the first ssh -t right after a prior cleanup session.
-    let mut last_status = -1;
+    let mut last_err = SshError::CommandFailed {
+        exit_code: -1,
+        detail: "SSH worker session exited immediately (remote script failed to stay up)".into(),
+    };
     for attempt in 1..=2 {
         let mut cmd = Command::new(exe);
         cmd.args(args)
             .current_dir(home_dir())
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -483,22 +560,62 @@ fn spawn_session_ssh(exe: &str, args: &[String], stdin_text: &str) -> Result<Ses
             exit_code: -1,
             detail: "SSH session stdin not available".into(),
         })?;
-        stdin.write_all(upload.as_bytes())?;
-        stdin.flush()?;
-        // Settle long enough for EncodedCommand + payload to reach Start-Process -Wait.
-        thread::sleep(Duration::from_millis(if attempt == 1 { 1200 } else { 2000 }));
-        match child.try_wait()? {
-            Some(status) => {
-                last_status = status.code().unwrap_or(-1);
+        let (tx, rx) = mpsc::channel();
+        drain_session_pipe(child.stdout.take(), tx.clone());
+        drain_session_pipe(child.stderr.take(), tx);
+        let mut saw_payload = false;
+        // Do not upload until the wrapper is reading; ConPTY can drop stdin that arrives too early.
+        if let Err(e) = wait_for_session_marker(
+            &mut child,
+            &rx,
+            SESSION_WRAPPER_READY,
+            SESSION_WRAPPER_WAIT,
+            &mut saw_payload,
+        ) {
+            last_err = e;
+            let _ = child.kill();
+            let _ = child.wait();
+            if attempt == 1 {
+                thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            return Err(last_err);
+        }
+        if let Err(e) = stdin.write_all(upload.as_bytes()).and_then(|_| stdin.flush()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.into());
+        }
+        if !saw_payload {
+            if let Err(e) = wait_for_session_marker(
+                &mut child,
+                &rx,
+                PAYLOAD_READY,
+                PAYLOAD_READY_WAIT,
+                &mut saw_payload,
+            ) {
+                last_err = e;
+                let _ = child.kill();
+                let _ = child.wait();
                 if attempt == 1 {
                     thread::sleep(Duration::from_millis(500));
                     continue;
                 }
-                return Err(SshError::CommandFailed {
-                    exit_code: last_status,
+                return Err(last_err);
+            }
+        }
+        match child.try_wait()? {
+            Some(status) => {
+                last_err = SshError::CommandFailed {
+                    exit_code: status.code().unwrap_or(-1),
                     detail: "SSH worker session exited immediately (remote script failed to stay up)"
                         .into(),
-                });
+                };
+                if attempt == 1 {
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                return Err(last_err);
             }
             None => {
                 return Ok(SessionChild {
@@ -508,10 +625,7 @@ fn spawn_session_ssh(exe: &str, args: &[String], stdin_text: &str) -> Result<Ses
             }
         }
     }
-    Err(SshError::CommandFailed {
-        exit_code: last_status,
-        detail: "SSH worker session exited immediately (remote script failed to stay up)".into(),
-    })
+    Err(last_err)
 }
 
 fn spawn_interactive_ssh(exe: &str, args: &[String]) -> Result<(), SshError> {
@@ -884,6 +998,18 @@ mod tests {
         let args = SshClient::build_ssh_args(&parts, true);
         assert!(args.contains(&"-t".to_string()));
         assert!(!args.contains(&"-T".to_string()));
+    }
+
+    #[test]
+    fn session_wrapper_announces_ready_before_reading_stdin() {
+        // Upload waits for this marker so ConPTY cannot drop the payload before ReadLine starts.
+        let ready = SSH_SESSION_WRAPPER_PS1
+            .find(SESSION_WRAPPER_READY)
+            .expect("session ready marker");
+        let read = SSH_SESSION_WRAPPER_PS1
+            .find("ReadLine")
+            .expect("stdin read");
+        assert!(ready < read);
     }
 
     #[test]

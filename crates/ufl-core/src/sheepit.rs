@@ -165,6 +165,7 @@ mod tests {
     fn payload_includes_login_gpu_and_urls() {
         let script = build_payload(&sample_worker(), &sample_global()).expect("payload");
         assert!(script.contains("[SHEEPIT] Payload script starting"));
+        assert!(script.contains("UFL_PAYLOAD_READY"));
         assert!(script.contains("-gpu', 'CPU'"));
         assert!(script.contains("-login', 'user'"));
         assert!(script.contains("key''quote"));

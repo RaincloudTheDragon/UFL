@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 
 # Write startup message to stderr so a future controller can capture it
 [Console]::Error.WriteLine('[SHEEPIT] Payload script starting...')
+Write-Output 'UFL_PAYLOAD_READY'
 
 try {
     $appData = [Environment]::GetFolderPath('ApplicationData')

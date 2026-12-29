@@ -580,6 +580,7 @@ mod tests {
         assert!(script.contains("Set-Location"));
         assert!(script.contains(r"C:\Flamenco") || script.contains("C:\\Flamenco"));
         assert!(script.contains("Payload script starting"));
+        assert!(script.contains("UFL_PAYLOAD_READY"));
         assert!(script.contains("Write-UflLog"));
         assert!(script.contains("FileShare]::ReadWrite"));
         assert!(script.contains("Warn: net use failed"));
