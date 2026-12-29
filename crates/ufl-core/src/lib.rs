@@ -37,5 +37,6 @@ pub use ssh::{
 };
 pub use worker::{
     batch_setstatus_offline, manager_signoff_local, orphan_cleanup, remote_signoff,
-    spawn_exit_cleanup, start_worker, stop_worker, WorkerError, WorkerKind, WorkerSession,
+    spawn_exit_cleanup, start_worker, stop_worker, teardown_worker_on_exit, WorkerError, WorkerKind,
+    WorkerSession,
 };

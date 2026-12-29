@@ -90,12 +90,19 @@ impl WorkerSession {
         false
     }
 
-    /// Hard-kill the local SSH process (only after Manager API signoff).
+    /// Hard-kill the local SSH process (toolbar Stop after signoff).
     pub fn kill(&mut self) -> Result<(), WorkerError> {
         self.stdin = None;
         let _ = self.child.kill();
         let _ = self.child.wait();
         Ok(())
+    }
+
+    /// Hang up the remote PTY like closing a legacy terminal tab: drop stdin, then close local ssh.
+    ///
+    /// OpenSSH with `-t` tears down the remote console when this client exits, so Flamenco/SheepIt on that PTY get the hangup.
+    pub fn hangup(&mut self) -> Result<(), WorkerError> {
+        self.kill()
     }
 
     /// Wrap an already-spawned child (unit tests for session liveness).
@@ -221,21 +228,12 @@ pub fn start_worker(
     }
     // Best-effort remote cleanup with a hard cap; a wedged SSH host must not block Start.
     crate::log::worker(&worker.name, "start: orphan cleanup");
-    {
-        let cleanup_worker = worker.clone();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let ssh = SshClient::new();
-            let _ = orphan_cleanup(&ssh, &cleanup_worker, kind);
-            let _ = tx.send(());
-        });
-        if rx.recv_timeout(Duration::from_secs(20)).is_err() {
-            crate::log::worker(
-                &worker.name,
-                "start: orphan cleanup timed out (continuing)",
-            );
-        }
-    }
+    orphan_cleanup_capped(
+        worker,
+        kind,
+        Duration::from_secs(20),
+        "start: orphan cleanup timed out (continuing)",
+    );
     // Brief gap so sshd can drop the cleanup connection before the long-lived session.
     thread::sleep(Duration::from_millis(300));
 
@@ -262,9 +260,23 @@ pub fn start_worker(
     Ok(WorkerSession::from_session_child(session))
 }
 
+/// Best-effort remote cleanup with a hard cap so a wedged SSH host cannot pin Start.
+fn orphan_cleanup_capped(worker: &WorkerConfig, kind: WorkerKind, cap: Duration, timeout_log: &str) {
+    let cleanup_worker = worker.clone();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let ssh = SshClient::new();
+        let _ = orphan_cleanup(&ssh, &cleanup_worker, kind);
+        let _ = tx.send(());
+    });
+    if rx.recv_timeout(cap).is_err() {
+        crate::log::worker(&worker.name, timeout_log);
+    }
+}
+
 /// Manager API offline from the control PC, then tear down ssh + force leftovers.
 ///
-/// Flamenco sequence: [`manager_signoff_local`] → [`orphan_cleanup`] (remote `taskkill` of flamenco-worker) → [`remote_cred_signoff`] → local ssh kill. Used by toolbar Stop and app exit so the remote process is never left running after UFL closes.
+/// Flamenco sequence: [`manager_signoff_local`] → [`orphan_cleanup`] (remote `taskkill` of flamenco-worker) → [`remote_cred_signoff`] → local ssh kill. Used by toolbar Stop so the worker goes offline while UFL stays open.
 pub fn stop_worker(
     ssh: &SshClient,
     worker: &WorkerConfig,
@@ -307,6 +319,25 @@ pub fn stop_worker(
         } else {
             crate::log::worker(&worker.name, "stop: ssh session exited after signoff");
         }
+    }
+    Ok(())
+}
+
+/// App close: hang up the live `ssh -t` PTY. Skip remote taskkill, Manager poll, and cred-signoff.
+///
+/// Closing the session is the legacy tab-close hangup. Next Start already clears Manager `error` and runs orphan cleanup. Toolbar Stop still uses [`stop_worker`].
+pub fn teardown_worker_on_exit(
+    worker: &WorkerConfig,
+    kind: WorkerKind,
+    mut session: Option<WorkerSession>,
+) -> Result<(), WorkerError> {
+    let _ = kind;
+    if let Some(ref mut s) = session {
+        crate::log::worker(
+            &worker.name,
+            format!("exit: hanging up ssh session pid {}", s.pid()),
+        );
+        let _ = s.hangup();
     }
     Ok(())
 }
@@ -666,6 +697,56 @@ mod tests {
         assert!(ORPHAN_CLEANUP_PS1.contains("@@WORKER_NAME@@"));
         assert!(ORPHAN_CLEANUP_PS1.contains("Orphan cleanup done"));
         assert!(ORPHAN_CLEANUP_PS1.contains("flamenco-worker"));
+    }
+
+    #[test]
+    fn exit_teardown_hangs_up_session_without_manager_poll() {
+        // App close hangs up the live ssh -t PTY; Manager/cred signoff and taskkill stay on toolbar Stop / next Start.
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "ping -n 20 127.0.0.1 >nul"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("20");
+            c
+        };
+        let child = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleeper");
+        let mut session = WorkerSession::from_child(child);
+        let worker = WorkerConfig {
+            id: 0,
+            name: "exit-teardown-test".into(),
+            enabled: true,
+            ssh: crate::prefs::SshConfig::default(),
+            worker_types: crate::prefs::WorkerTypeConfig::default(),
+        };
+        teardown_worker_on_exit(&worker, WorkerKind::Flamenco, Some(session)).expect("teardown");
+        // Session is moved into teardown; spawn a second sleeper to assert hangup itself reaps the child.
+        let child = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "ping -n 20 127.0.0.1 >nul"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn sleeper")
+        } else {
+            std::process::Command::new("sleep")
+                .arg("20")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn sleeper")
+        };
+        session = WorkerSession::from_child(child);
+        session.hangup().expect("hangup");
+        assert!(session.poll_exit().is_some());
     }
 
     #[test]

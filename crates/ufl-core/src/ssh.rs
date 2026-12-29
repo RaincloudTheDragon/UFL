@@ -453,7 +453,7 @@ pub struct SessionChild {
 
 /// Spawn ssh without waiting; upload script via stdin + sentinel; keep stdin open.
 ///
-/// Always `CREATE_NO_WINDOW` on Windows; no artist-visible console. Flamenco Manager signoff is done via the Manager API before this child is killed (not via local Ctrl+C).
+/// Always `CREATE_NO_WINDOW` on Windows; no artist-visible console. App exit hangs up by closing this ssh -t child so the remote PTY drops.
 fn spawn_session_ssh(exe: &str, args: &[String], stdin_text: &str) -> Result<SessionChild, SshError> {
     // Windows ConPTY ReadLine wants CRLF; bare LF can make the wrapper mis-parse or exit early on some hosts.
     let body = stdin_text.replace("\r\n", "\n").replace('\r', "\n");

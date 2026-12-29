@@ -271,6 +271,8 @@ enum JobEvent {
 struct OperatorControl {
     /// When false, the farm operator tears down and exits instead of reconnecting.
     desired: AtomicBool,
+    /// App close: skip Manager/cred signoff and hang up the ssh -t PTY.
+    exiting: AtomicBool,
     /// One-shot Revive while this worker is already desired-online.
     revive: AtomicBool,
     /// Reply channel so the Revive batch can wait for the farm operator's recover pass.
@@ -411,7 +413,11 @@ fn run_operator(
         thread::sleep(Duration::from_millis(200));
     }
     // Stop/exit: tear down whatever session is live so the remote worker cannot linger.
-    let _ = worker::stop_worker(&ssh, &worker, &global, kind, session.take());
+    if control.exiting.load(Ordering::SeqCst) {
+        let _ = worker::teardown_worker_on_exit(&worker, kind, session.take());
+    } else {
+        let _ = worker::stop_worker(&ssh, &worker, &global, kind, session.take());
+    }
     let _ = mode_name;
     let _ = tx;
 }
@@ -2074,6 +2080,7 @@ impl UflApp {
         let prior_session = self.sessions.remove(&key);
         let control = Arc::new(OperatorControl {
             desired: AtomicBool::new(true),
+            exiting: AtomicBool::new(false),
             revive: AtomicBool::new(false),
             revive_reply: std::sync::Mutex::new(None),
         });
@@ -2941,12 +2948,12 @@ impl UflApp {
         }
     }
 
-    /// Full Stop sequence per live session (same as toolbar Stop) so remote flamenco-worker is killed.
+    /// Fast teardown per live session: hang up the ssh -t PTY. Skip Manager/cred signoff and remote taskkill.
     ///
-    /// Previously only posted Manager offline + killed local SSH PIDs, which could leave Windows workers running until a later deploy force-kill.
+    /// Previously ran the full toolbar Stop, which left the window unresponsive until every signoff poll finished.
     /// Desired-online farm operators are cancelled first so a dying session cannot spawn a reconnect during exit.
     fn stop_session_workers_on_exit(&mut self) {
-        // Cancel desired-online first so farm operators cannot restart workers during exit.
+        // Mark exiting before clearing desired so operators take the fast teardown path.
         let operators: Vec<((String, WorkerKind), OperatorHandle)> =
             self.operators.drain().collect();
         if !operators.is_empty() {
@@ -2956,6 +2963,7 @@ impl UflApp {
             ));
             let mut joins = Vec::with_capacity(operators.len());
             for ((_name, _kind), mut handle) in operators {
+                handle.control.exiting.store(true, Ordering::SeqCst);
                 handle.control.desired.store(false, Ordering::SeqCst);
                 if let Some(join) = handle.join.take() {
                     joins.push(join);
@@ -2969,35 +2977,32 @@ impl UflApp {
             return;
         }
         let n = self.sessions.len();
-        ufl_core::log::plain(format!("exit: stopping {n} worker(s) (full Stop sequence)..."));
-        let global = self.prefs.global_settings.clone();
+        ufl_core::log::plain(format!("exit: stopping {n} leftover worker session(s)..."));
         let workers = self.prefs.workers.clone();
         let drained: Vec<((String, WorkerKind), WorkerSession)> =
             self.sessions.drain().collect();
 
-        // Parallel per host; same work as toolbar Stop, but exit must not serialize every poll.
+        // Parallel per host; leftover Revive sessions use the same fast teardown as farm operators.
         let mut handles = Vec::with_capacity(drained.len());
         for ((name, kind), session) in drained {
-            let global = global.clone();
             let worker = workers.iter().find(|w| w.name == name).cloned();
             handles.push(thread::spawn(move || {
-                let ssh = SshClient::new();
                 let Some(worker) = worker else {
                     ufl_core::log::plain(format!(
-                        "exit: no prefs for '{name}'; killing local ssh only"
+                        "exit: no prefs for '{name}'; hanging up local ssh only"
                     ));
                     let mut session = session;
-                    let _ = session.kill();
+                    let _ = session.hangup();
                     return;
                 };
-                match worker::stop_worker(&ssh, &worker, &global, kind, Some(session)) {
+                match worker::teardown_worker_on_exit(&worker, kind, Some(session)) {
                     Ok(()) => ufl_core::log::plain(format!(
-                        "exit: '{}' ({}) stopped",
+                        "exit: '{}' ({}) torn down",
                         worker.name,
                         kind.display_name()
                     )),
                     Err(e) => ufl_core::log::plain(format!(
-                        "exit: '{}' stop incomplete: {e}",
+                        "exit: '{}' teardown incomplete: {e}",
                         worker.name
                     )),
                 }
@@ -3162,10 +3167,28 @@ mod tests {
         // Toolbar Stop / app exit store desired=false before joining the farm operator thread.
         let control = OperatorControl {
             desired: AtomicBool::new(true),
+            exiting: AtomicBool::new(false),
             revive: AtomicBool::new(false),
             revive_reply: std::sync::Mutex::new(None),
         };
         control.desired.store(false, Ordering::SeqCst);
+        assert!(!control.desired.load(Ordering::SeqCst));
+        // Toolbar Stop leaves exiting false so the operator still runs full stop_worker.
+        assert!(!control.exiting.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn exit_marks_operator_exiting_before_clearing_desired() {
+        // App close sets exiting so teardown skips Manager/cred signoff.
+        let control = OperatorControl {
+            desired: AtomicBool::new(true),
+            exiting: AtomicBool::new(false),
+            revive: AtomicBool::new(false),
+            revive_reply: std::sync::Mutex::new(None),
+        };
+        control.exiting.store(true, Ordering::SeqCst);
+        control.desired.store(false, Ordering::SeqCst);
+        assert!(control.exiting.load(Ordering::SeqCst));
         assert!(!control.desired.load(Ordering::SeqCst));
     }
 }
