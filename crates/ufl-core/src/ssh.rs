@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,10 @@ const LOCALAPPDATA_PATH_PS1: &str = include_str!("../scripts/localappdata_path.p
 
 /// Cap for short remote ssh commands/scripts so one wedged host cannot pin a batch overnight.
 const SSH_CAPTURE_TIMEOUT: Duration = Duration::from_secs(90);
+/// LAN SSH + remote PowerShell should print something almost immediately; silence means the session is wedged.
+const SSH_SETUP_TIMEOUT: Duration = Duration::from_secs(8);
+/// TCP connect on the farm LAN should succeed in well under a second; fail fast and let the farm operator retry.
+const SSH_CONNECT_TIMEOUT_SECS: &str = "5";
 /// SCP of worker binaries can take longer on a slow link; still must not wait forever.
 const SCP_CAPTURE_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -39,6 +44,8 @@ pub enum SshError {
     CommandFailed { exit_code: i32, detail: String },
     /// Non-interactive ssh/scp exceeded the wait cap; the child was killed.
     TimedOut { secs: u64 },
+    /// SSH produced no output before the setup cap; the child was killed so Start can retry.
+    SetupTimedOut { secs: u64 },
     EmptyLocalAppData { worker: String },
     /// Unix: no `$TERMINAL` / known emulator to host an interactive Attach session.
     NoTerminal,
@@ -53,6 +60,12 @@ impl std::fmt::Display for SshError {
             }
             Self::TimedOut { secs } => {
                 write!(f, "SSH timed out after {secs}s (child killed)")
+            }
+            Self::SetupTimedOut { secs } => {
+                write!(
+                    f,
+                    "SSH produced no output in {secs}s (session wedged; child killed)"
+                )
             }
             Self::EmptyLocalAppData { worker } => {
                 write!(f, "Unable to read LocalAppData path on {worker}")
@@ -191,7 +204,9 @@ impl SshClient {
     pub fn build_ssh_args(parts: &SshConnectionParts, interactive: bool) -> Vec<String> {
         let mut args = vec![
             "-o".into(),
-            "ConnectTimeout=15".into(),
+            format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"),
+            "-o".into(),
+            "BatchMode=yes".into(),
             "-o".into(),
             "ServerAliveInterval=15".into(),
             "-o".into(),
@@ -215,7 +230,9 @@ impl SshClient {
     pub fn build_scp_args(parts: &SshConnectionParts) -> Vec<String> {
         let mut args = vec![
             "-o".into(),
-            "ConnectTimeout=15".into(),
+            format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"),
+            "-o".into(),
+            "BatchMode=yes".into(),
             "-o".into(),
             "ServerAliveInterval=15".into(),
             "-o".into(),
@@ -248,7 +265,14 @@ impl SshClient {
         let parts = Self::parts_for(worker);
         let mut args = Self::build_ssh_args(&parts, interactive);
         args.push(command.to_string());
-        run_capture(ssh_exe(), &args, None, interactive, SSH_CAPTURE_TIMEOUT)
+        run_capture(
+            ssh_exe(),
+            &args,
+            None,
+            interactive,
+            SSH_CAPTURE_TIMEOUT,
+            Some(SSH_SETUP_TIMEOUT),
+        )
     }
 
     /// Pipe a PowerShell script to the remote host via stdin.
@@ -272,7 +296,14 @@ impl SshClient {
         ));
         // Editors sometimes save scripts with a UTF-8 BOM; strip so remote `& $p` stays valid.
         let script = script.strip_prefix('\u{feff}').unwrap_or(script);
-        run_capture(ssh_exe(), &args, Some(script), interactive, SSH_CAPTURE_TIMEOUT)
+        run_capture(
+            ssh_exe(),
+            &args,
+            Some(script),
+            interactive,
+            SSH_CAPTURE_TIMEOUT,
+            Some(SSH_SETUP_TIMEOUT),
+        )
     }
 
     /// Detect remote OS (`uname -s`, with a Windows fallback). Cached per worker name.
@@ -371,7 +402,7 @@ impl SshClient {
         }
         // Single argv (spaces OK); do not add shell-style quotes.
         args.push(format!("{}:{}", parts.host, posix));
-        run_capture(scp_exe(), &args, None, false, SCP_CAPTURE_TIMEOUT)?;
+        run_capture(scp_exe(), &args, None, false, SCP_CAPTURE_TIMEOUT, None)?;
         Ok(())
     }
 
@@ -584,6 +615,7 @@ fn run_capture(
     stdin_text: Option<&str>,
     interactive: bool,
     timeout: Duration,
+    setup_timeout: Option<Duration>,
 ) -> Result<String, SshError> {
     let mut cmd = Command::new(exe);
     cmd.args(args)
@@ -616,19 +648,22 @@ fn run_capture(
             }
         })
     });
+    let saw_output = Arc::new(AtomicBool::new(false));
     let stdout_join = {
         let stdout = child.stdout.take();
-        thread::spawn(move || read_pipe(stdout))
+        let saw = Arc::clone(&saw_output);
+        thread::spawn(move || read_pipe(stdout, saw))
     };
     let stderr_join = {
         let stderr = child.stderr.take();
-        thread::spawn(move || read_pipe(stderr))
+        let saw = Arc::clone(&saw_output);
+        thread::spawn(move || read_pipe(stderr, saw))
     };
 
     let status = if interactive {
         child.wait()?
     } else {
-        wait_child_timeout(&mut child, timeout)?
+        wait_child_timeout(&mut child, timeout, setup_timeout, &saw_output)?
     };
     if let Some(h) = stdin_join {
         let _ = h.join();
@@ -662,20 +697,47 @@ fn run_capture(
     Ok(result)
 }
 
-fn read_pipe(pipe: Option<impl Read>) -> Vec<u8> {
+fn read_pipe(pipe: Option<impl Read>, saw_output: Arc<AtomicBool>) -> Vec<u8> {
     let mut buf = Vec::new();
     if let Some(mut pipe) = pipe {
-        let _ = pipe.read_to_end(&mut buf);
+        let mut tmp = [0u8; 4096];
+        loop {
+            match pipe.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    saw_output.store(true, Ordering::SeqCst);
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(_) => break,
+            }
+        }
     }
     buf
 }
 
 /// Poll `try_wait` until exit or `timeout`; kill the child so a wedged ssh cannot hang Start.
-fn wait_child_timeout(child: &mut Child, timeout: Duration) -> Result<ExitStatus, SshError> {
-    let deadline = Instant::now() + timeout;
+///
+/// When `setup_timeout` is set, silence past that cap is treated as a wedged connect/setup rather than a slow script.
+fn wait_child_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    setup_timeout: Option<Duration>,
+    saw_output: &AtomicBool,
+) -> Result<ExitStatus, SshError> {
+    let start = Instant::now();
+    let deadline = start + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
+        }
+        if let Some(setup) = setup_timeout {
+            if !saw_output.load(Ordering::SeqCst) && start.elapsed() >= setup {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SshError::SetupTimedOut {
+                    secs: setup.as_secs(),
+                });
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -806,6 +868,8 @@ mod tests {
         let args = SshClient::build_ssh_args(&parts, false);
         assert!(args.contains(&"-T".to_string()));
         assert!(args.windows(2).any(|w| w[0] == "-p" && w[1] == "22"));
+        assert!(args.iter().any(|a| a == "ConnectTimeout=5"));
+        assert!(args.iter().any(|a| a == "BatchMode=yes"));
         assert_eq!(args.last().map(String::as_str), Some("h"));
     }
 
@@ -877,6 +941,7 @@ mod tests {
             None,
             false,
             Duration::from_secs(1),
+            None,
         )
         .unwrap_err();
         #[cfg(not(windows))]
@@ -886,9 +951,43 @@ mod tests {
             None,
             false,
             Duration::from_secs(1),
+            None,
         )
         .unwrap_err();
         assert!(matches!(err, SshError::TimedOut { secs: 1 }));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn setup_timeout_kills_silent_child() {
+        // A wedged SSH setup prints nothing; do not sit on the long capture cap.
+        let start = Instant::now();
+        #[cfg(windows)]
+        let err = run_capture(
+            "powershell",
+            &[
+                "-NoLogo".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Start-Sleep -Seconds 30".into(),
+            ],
+            None,
+            false,
+            Duration::from_secs(20),
+            Some(Duration::from_secs(1)),
+        )
+        .unwrap_err();
+        #[cfg(not(windows))]
+        let err = run_capture(
+            "sleep",
+            &["30".into()],
+            None,
+            false,
+            Duration::from_secs(20),
+            Some(Duration::from_secs(1)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SshError::SetupTimedOut { secs: 1 }));
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 

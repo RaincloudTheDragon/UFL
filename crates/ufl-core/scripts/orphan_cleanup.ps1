@@ -3,6 +3,8 @@ $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'SilentlyContinue'
 $WorkerType = '@@WORKER_TYPE@@'
 $WorkerName = '@@WORKER_NAME@@'
+# Print immediately so the control-side SSH setup watchdog sees a live session before taskkill/schtasks.
+Write-Output ("Orphan cleanup starting for {0}." -f $WorkerName)
 $dataRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'UnifiedWorkers'
 $instanceRoot = Join-Path (Join-Path $dataRoot $WorkerType) $WorkerName
 $metaPath = Join-Path $instanceRoot 'state\worker-info.json'

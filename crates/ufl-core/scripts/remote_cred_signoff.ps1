@@ -5,6 +5,8 @@ $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'SilentlyContinue'
 $ManagerUrl = '@@MANAGER_URL@@'.Trim().TrimEnd('/')
 $WorkerPath = '@@WORKER_PATH@@'
+# Print immediately so the control-side SSH setup watchdog sees a live session before DNS/HTTP.
+Write-Output 'cred_signoff: start'
 
 function Resolve-ManagerIpv4([string]$url) {
     if (-not $url) { return $url }
